@@ -12,6 +12,13 @@ const assert = std.debug.assert;
 pub const nonce_bytes: u8 = 12;
 pub const tag_bytes: u8 = 16;
 
+/// What a ClientHello offers when its embedder names nothing narrower: all
+/// three, AES-128-GCM first — the order the server's own preference list
+/// starts with.
+pub const offer_default = [_]CipherSuite{ .aes_128_gcm_sha256, .chacha20_poly1305_sha256, .aes_256_gcm_sha384 };
+/// The most an offer holds: each suite once.
+pub const offer_max: u8 = offer_default.len;
+
 /// The largest key and hash any suite uses — sizing constants for buffers
 /// that must hold whichever suite was negotiated at runtime.
 pub const key_bytes_max: u8 = 32;

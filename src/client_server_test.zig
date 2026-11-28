@@ -98,6 +98,11 @@ const Harness = struct {
         /// library is perfectly able to verify.
         client_verify_schemes: []const backend.SignatureScheme =
             &client_messages.signature_schemes_default,
+        /// What the client's hello offers, in preference order: narrowing
+        /// it is how a test keys a session under ChaCha20-Poly1305 or
+        /// AES-256-GCM, which the server's own preference never picks
+        /// over AES-128-GCM.
+        client_cipher_suites: []const cipher_suite.CipherSuite = &cipher_suite.offer_default,
         /// §4.4.2's signing set, narrowed. Null leaves the choice to the
         /// key, which is what almost every test here wants.
         server_signing_schemes: ?[]const u16 = null,
@@ -163,6 +168,7 @@ const Harness = struct {
             .resume_session = resume_session,
             .retry_key_share_private = options.retry_private,
             .verify_schemes = options.client_verify_schemes,
+            .cipher_suites = options.client_cipher_suites,
             .client_credentials = options.client_credentials,
             .client_auth_flight = if (options.client_credentials != null)
                 &harness.client_auth_flight
@@ -932,6 +938,72 @@ test "end to end through a HelloRetryRequest: working keys, data, agreeing expor
     const pong_event = (try harness.client.handleRecord(pong, &buffers.scratch)).?;
     try testing.expectEqualSlices(u8, "and back", pong_event.application_data);
     try expectExportAgreement(&harness.server, &harness.client);
+}
+
+test "§4.1.3: a narrowed offer is what the hello carries, and what both ends key under" {
+    // The server prefers AES-128-GCM, so a client offering all three never
+    // keys a session under the other two — the way an embedder testing
+    // ChaCha20-Poly1305 or AES-256-GCM over a real peer reaches them.
+    for ([_]cipher_suite.CipherSuite{ .chacha20_poly1305_sha256, .aes_256_gcm_sha384 }) |suite| {
+        var buffers: Buffers = .{};
+        var harness: Harness = undefined;
+        try harness.init(.{ .client_cipher_suites = &.{suite} });
+        defer harness.deinit();
+        const first = harness.client.start(&buffers.client_out);
+        const hello = try client_hello_mod.parse(first[record.header_bytes..]);
+        try testing.expectEqual(@as(usize, 2), hello.cipher_suites_wire.len);
+        try testing.expect(hello.offersSuite(suite));
+
+        // Again from the top: `connect` sends its own first flight.
+        harness.deinit();
+        try harness.init(.{ .client_cipher_suites = &.{suite} });
+        try harness.connect(&buffers);
+        try testing.expectEqual(suite, std.meta.activeTag(harness.client.ladder.?));
+        const ping = try harness.client.sendApplicationData("under one suite", &buffers.client_out);
+        const ping_event = (try harness.server.handleRecord(ping, &buffers.server_out)).?;
+        try testing.expectEqualSlices(u8, "under one suite", ping_event.application_data);
+        const pong = try harness.server.sendApplicationData("and back", &buffers.server_out);
+        const pong_event = (try harness.client.handleRecord(pong, &buffers.scratch)).?;
+        try testing.expectEqualSlices(u8, "and back", pong_event.application_data);
+        try expectExportAgreement(&harness.server, &harness.client);
+    }
+}
+
+test "§4.1.3: a server naming a suite we did not offer is illegal_parameter, hello or retry" {
+    // With all three offered, every suite the wire can name was offered;
+    // a narrowed offer is what makes "not offered" a case at all.
+    var buffers: Buffers = .{};
+    var harness: Harness = undefined;
+    try harness.init(.{ .client_cipher_suites = &.{.chacha20_poly1305_sha256}, .retry_private = @splat(0x71) });
+    defer harness.deinit();
+    _ = harness.client.start(&buffers.client_out);
+    var wire_buffer: [record.header_bytes + server_messages.server_hello_bytes_max]u8 = undefined;
+    var message_buffer: [server_messages.server_hello_bytes_max]u8 = undefined;
+    const hello = server_messages.serverHello(
+        &message_buffer,
+        &@as([32]u8, @splat(0x55)),
+        &@as([32]u8, @splat(0x44)),
+        .aes_128_gcm_sha256,
+        client_hello_mod.group_x25519,
+        &@as([32]u8, @splat(0x09)),
+        null,
+    );
+    record.writeHeader(.{ .content_type = .handshake, .length = @intCast(hello.len) }, wire_buffer[0..record.header_bytes]);
+    @memcpy(wire_buffer[record.header_bytes..][0..hello.len], hello);
+    try testing.expectError(
+        error.BadServerHello,
+        harness.client.handleRecord(wire_buffer[0 .. record.header_bytes + hello.len], &buffers.scratch),
+    );
+    try testing.expectEqual(ClientHandshake.State.failed, harness.client.state);
+
+    var retried: Harness = undefined;
+    try retried.init(.{ .client_cipher_suites = &.{.chacha20_poly1305_sha256}, .retry_private = @splat(0x71) });
+    defer retried.deinit();
+    _ = retried.client.start(&buffers.client_out);
+    // `retryRecord` names AES-128-GCM.
+    const retry = retryRecord(&wire_buffer, client_hello_mod.group_secp256r1);
+    try testing.expectError(error.BadServerHello, retried.client.handleRecord(retry, &buffers.scratch));
+    try testing.expectEqual(ClientHandshake.State.failed, retried.client.state);
 }
 
 test "end to end: a resumed session crosses a HelloRetryRequest" {
