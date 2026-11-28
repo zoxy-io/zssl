@@ -119,6 +119,9 @@ pub const HelloParams = struct {
     /// HelloRetryRequest, which is a way of being untestable as much as
     /// it is a way of being narrow (DESIGN.md §1).
     groups: []const u16,
+    /// The cipher suites offered, in preference order: the server picks
+    /// from these alone (§4.1.3), so one absent here is never negotiated.
+    cipher_suites: []const CipherSuite = &cipher_suite.offer_default,
     /// §4.2.3's `signature_algorithms`, in preference order — what we
     /// will accept in the server's CertificateVerify. §4.4.3 makes this
     /// a promise rather than a hint: a signature under a scheme absent
@@ -149,6 +152,8 @@ pub fn clientHello(out: []u8, params: *const HelloParams) []const u8 {
     if (params.server_name) |name| assert(name.len <= 255);
     assert(params.alpn_protocols.len <= alpn_protocols_max);
     assert(params.groups.len >= 1);
+    assert(params.cipher_suites.len >= 1);
+    assert(params.cipher_suites.len <= cipher_suite.offer_max);
     assert(params.signature_schemes.len >= 1);
     assert(params.share_public.len >= 1);
     if (params.cookie) |cookie| assert(cookie.len >= 1);
@@ -160,12 +165,8 @@ pub fn clientHello(out: []u8, params: *const HelloParams) []const u8 {
     builder.putSlice(params.random);
     builder.putByte(@intCast(params.session_id.len));
     builder.putSlice(params.session_id);
-    // All three §B.4 suites, AES-128-GCM first — the order the server's
-    // own preference list starts with.
-    builder.putU16(6);
-    builder.putU16(@backingInt(CipherSuite.aes_128_gcm_sha256));
-    builder.putU16(@backingInt(CipherSuite.chacha20_poly1305_sha256));
-    builder.putU16(@backingInt(CipherSuite.aes_256_gcm_sha384));
+    builder.putU16(@intCast(2 * params.cipher_suites.len));
+    for (params.cipher_suites) |suite| builder.putU16(@backingInt(suite));
     builder.putByte(1);
     builder.putByte(0);
     const extensions = builder.markU16();

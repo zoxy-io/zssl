@@ -364,6 +364,13 @@ pub const Config = struct {
         client_hello.group_secp256r1,
         client_hello.group_secp384r1,
     },
+    /// The cipher suites the ClientHello offers, in preference order (RFC
+    /// 8446 §B.4). The server picks from these alone, and a ServerHello
+    /// naming another is an illegal_parameter abort (§4.1.3), so narrowing
+    /// it is how an embedder insists on a suite — ChaCha20-Poly1305 for a
+    /// client without AES hardware, say, or one suite for a test to run
+    /// under. Each suite at most once.
+    cipher_suites: []const CipherSuite = &cipher_suite.offer_default,
     /// §4.2.3's `signature_algorithms`: what we will accept in the
     /// server's CertificateVerify, in preference order. Narrowing it is
     /// how a deployment refuses a scheme it holds the code for — and
@@ -552,6 +559,14 @@ pub const Error = backend.Error || backend.SignError || protect.Error || session
 
 pub const out_bytes_min: u32 = record.wire_record_bytes_max;
 
+/// Whether the hello offered `suite`: what a ServerHello or a
+/// HelloRetryRequest may name (§4.1.3, §4.1.4).
+fn offered(self: *const ClientHandshake, suite: CipherSuite) bool {
+    assert(self.config.cipher_suites.len >= 1);
+    assert(self.config.cipher_suites.len <= cipher_suite.offer_max);
+    return std.mem.indexOfScalar(CipherSuite, self.config.cipher_suites, suite) != null;
+}
+
 pub fn init(config: *const Config) ClientHandshake {
     assert(config.session_id.len <= 32);
     assert(config.reassembly.len >= 8192);
@@ -561,6 +576,19 @@ pub fn init(config: *const Config) ClientHandshake {
         assert(protocol.len <= client_messages.alpn_protocol_bytes_max);
     }
     assert(!std.mem.allEqual(u8, &config.x25519_private, 0));
+    assert(config.cipher_suites.len >= 1);
+    assert(config.cipher_suites.len <= cipher_suite.offer_max);
+    for (config.cipher_suites, 0..) |suite, index| {
+        assert(std.mem.indexOfScalar(CipherSuite, config.cipher_suites[0..index], suite) == null);
+    }
+    // 0-RTT is sealed under the ticket's suite, which the server keys only
+    // if it picks that suite (§4.2.10): an offer without it contradicts the
+    // early data the embedder asked to send.
+    if (config.resume_session) |resumption| {
+        if (resumption.early_data) |terms| {
+            assert(std.mem.indexOfScalar(CipherSuite, config.cipher_suites, terms.suite) != null);
+        }
+    }
     // Only when it can be reached. `wire.Builder` bounds nothing, so a
     // buffer too small for the chain is an out-of-bounds write rather
     // than a handshake failure — and a client that configured
@@ -733,6 +761,7 @@ fn buildFirstHello(self: *ClientHandshake) void {
         .share_group = client_hello.group_x25519,
         .share_public = self.key_share.?.publicValue(),
         .groups = self.config.groups,
+        .cipher_suites = self.config.cipher_suites,
         .signature_schemes = self.config.verify_schemes,
         .server_name = self.config.server_name,
         .alpn_protocols = self.config.alpn_protocols,
@@ -1014,6 +1043,9 @@ fn handleHelloRetryRequest(
     const echo = try body.takeSlice(try body.takeByte());
     if (!std.mem.eql(u8, echo, self.config.session_id)) return error.BadServerHello;
     const suite = CipherSuite.fromWire(try body.takeU16()) orelse return error.BadServerHello;
+    // §4.1.3: "A client which receives a cipher suite that was not offered
+    // MUST abort the handshake with an "illegal_parameter" alert."
+    if (!self.offered(suite)) return error.BadServerHello;
     // §4.1.3: legacy_compression_method "MUST be a single byte with
     // value 0". A field with exactly one legal value carrying another is
     // a message that could not be decoded (§6.2), not a parameter we
@@ -1122,6 +1154,7 @@ fn writeRetryHello(
         .share_group = selected,
         .share_public = share,
         .groups = self.config.groups,
+        .cipher_suites = self.config.cipher_suites,
         .signature_schemes = self.config.verify_schemes,
         .cookie = cookie,
         .server_name = self.config.server_name,
@@ -1239,6 +1272,9 @@ fn handleServerHello(self: *ClientHandshake, message: []const u8, out: []u8) Err
     const echo = try body.takeSlice(try body.takeByte());
     if (!std.mem.eql(u8, echo, self.config.session_id)) return error.BadServerHello;
     const suite = CipherSuite.fromWire(try body.takeU16()) orelse return error.BadServerHello;
+    // §4.1.3: "A client which receives a cipher suite that was not offered
+    // MUST abort the handshake with an "illegal_parameter" alert."
+    if (!self.offered(suite)) return error.BadServerHello;
     // §4.1.3: legacy_compression_method "MUST be a single byte with
     // value 0". A field with exactly one legal value carrying another is
     // a message that could not be decoded (§6.2), not a parameter we
