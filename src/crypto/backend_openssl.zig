@@ -1,5 +1,6 @@
 //! The libcrypto primitive backend: AEAD record protection, RFC 9001
-//! packet and header protection, and X25519.
+//! packet and header protection, X25519, and the SHA-2 compression under
+//! the transcript, HKDF and HMAC.
 //!
 //! This file and `c.zig` are the codebase's entire C surface. The division
 //! of trust is DESIGN.md §2: constant-time primitives come from the
@@ -19,7 +20,8 @@
 //! traffic key and reused per record; the X25519 objects live only for the
 //! duration of one handshake's key agreement. QUIC's `PacketAead` and
 //! `HeaderProtection` follow the record rule: one context per key, made
-//! once, reused for every packet under it.
+//! once, reused for every packet under it. `Sha256`/`Sha384` allocate
+//! nothing: their context is a value the caller holds.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -428,6 +430,96 @@ pub const HeaderProtection = struct {
         }
     }
 };
+
+/// SHA-256 under the transcript, HKDF and HMAC of the SHA-256 suites.
+pub const Sha256 = Sha2(.{
+    .Context = c.SHA256_CTX,
+    .digest_length = 32,
+    .block_length = 64,
+    .init = c.SHA256_Init,
+    .update = c.SHA256_Update,
+    .final = c.SHA256_Final,
+});
+
+/// SHA-384 under the transcript, HKDF and HMAC of TLS_AES_256_GCM_SHA384.
+pub const Sha384 = Sha2(.{
+    .Context = c.SHA512_CTX,
+    .digest_length = 48,
+    .block_length = 128,
+    .init = c.SHA384_Init,
+    .update = c.SHA384_Update,
+    .final = c.SHA384_Final,
+});
+
+/// A SHA-2 hash with std.crypto's interface (`init`, `update`, `final`,
+/// `hash`, `digest_length`, `block_length`), so `std.crypto.auth.hmac`
+/// and everything above it in zssl takes it unchanged. DESIGN.md §2 says
+/// why the compression is libcrypto's: std picks its SHA-NI or ARMv8 SHA2
+/// code at *compile* time from the target's CPU features, and a release
+/// built for a baseline such as `x86_64_v3` or generic aarch64 cannot
+/// name them, so it hashed in scalar code on every CPU. libcrypto picks
+/// from cpuid at run time.
+///
+/// The low-level `SHA256_*`/`SHA384_*` calls and not `EVP_Digest*`, for
+/// two reasons. The context is a plain struct, so the state copies by
+/// value, which is how `Transcript.currentHash` snapshots it; an
+/// `EVP_MD_CTX` is a pointer, and copying one aliases it. And it costs no
+/// allocation and no algorithm fetch, so hashing never reaches the
+/// embedder's heap. OpenSSL 3 marks these calls deprecated; the pinned
+/// 3.5.7 still builds and exports them, and a repin to a release that
+/// drops them is where this choice gets revisited.
+///
+/// The lengths are `comptime_int`, as std's are: this type stands in for
+/// std's, and HMAC and HKDF do their length arithmetic in its terms.
+fn Sha2(comptime spec: anytype) type {
+    return struct {
+        context: spec.Context,
+
+        const Self = @This();
+
+        pub const digest_length = spec.digest_length;
+        pub const block_length = spec.block_length;
+        pub const Options = struct {};
+
+        comptime {
+            assert(digest_length == 32 or digest_length == 48);
+            assert(block_length == 64 or block_length == 128);
+        }
+
+        /// Hashing cannot fail: these calls return 1 unconditionally.
+        /// `md_len` is what `*_Init` sets and nothing else changes, so in
+        /// a Debug build, where undefined memory is 0xaa, a context that
+        /// never passed through `init` trips the assertion. It does not
+        /// catch reuse after `final`, which leaves `md_len` alone.
+        pub fn init(options: Options) Self {
+            _ = options;
+            var self: Self = undefined;
+            const status = spec.init(&self.context);
+            assert(status == 1);
+            assert(self.context.md_len == digest_length);
+            return self;
+        }
+
+        pub fn update(self: *Self, bytes: []const u8) void {
+            assert(self.context.md_len == digest_length);
+            const status = spec.update(&self.context, bytes.ptr, bytes.len);
+            assert(status == 1);
+        }
+
+        pub fn final(self: *Self, out: *[digest_length]u8) void {
+            assert(self.context.md_len == digest_length);
+            const status = spec.final(out, &self.context);
+            assert(status == 1);
+        }
+
+        pub fn hash(bytes: []const u8, out: *[digest_length]u8, options: Options) void {
+            var state = init(options);
+            assert(state.context.num == 0);
+            state.update(bytes);
+            state.final(out);
+        }
+    };
+}
 
 pub const x25519_key_bytes: u8 = 32;
 
@@ -1142,6 +1234,64 @@ test "AEAD differential against std.crypto, all three suites" {
                 error.AuthenticationFailed,
                 aead.open(&nonce, additional_data, ours[0..length], &ours_tag, opened[0..length]),
             );
+        }
+    }
+}
+
+test "SHA-2 differential against std.crypto: one-shot, split, snapshot, HMAC" {
+    // std's SHA-2 shares no code with libcrypto's. Agreement at every
+    // length across both block sizes' padding edges (55/56, 111/112), at
+    // every split point, and through a by-value snapshot is the oracle the
+    // transcript, the key schedule and HKDF rest on.
+    var input: [300]u8 = undefined;
+    for (&input, 0..) |*byte, index| byte.* = @truncate(index *% 151 +% 7);
+
+    inline for (.{
+        .{ Sha256, std.crypto.hash.sha2.Sha256 },
+        .{ Sha384, std.crypto.hash.sha2.Sha384 },
+    }) |pair| {
+        const Ours = pair[0];
+        const Std = pair[1];
+        comptime assert(Ours.digest_length == Std.digest_length);
+        comptime assert(Ours.block_length == Std.block_length);
+        var whole: [Std.digest_length]u8 = undefined;
+        Std.hash(&input, &whole, .{});
+
+        for (0..input.len + 1) |length| {
+            var ours: [Ours.digest_length]u8 = undefined;
+            var theirs: [Std.digest_length]u8 = undefined;
+            Ours.hash(input[0..length], &ours, .{});
+            Std.hash(input[0..length], &theirs, .{});
+            try std.testing.expectEqualSlices(u8, &theirs, &ours);
+
+            // Two pieces split at `length`, snapshotted by value at the
+            // split the way `Transcript.currentHash` does: the copy
+            // finalizes the prefix, the original goes on to the whole.
+            var state = Ours.init(.{});
+            state.update(input[0..length]);
+            var snapshot = state;
+            state.update(input[length..]);
+            snapshot.final(&ours);
+            try std.testing.expectEqualSlices(u8, &theirs, &ours);
+            state.final(&ours);
+            try std.testing.expectEqualSlices(u8, &whole, &ours);
+        }
+
+        var bytewise = Ours.init(.{});
+        for (0..input.len) |index| bytewise.update(input[index..][0..1]);
+        var ours: [Ours.digest_length]u8 = undefined;
+        bytewise.final(&ours);
+        try std.testing.expectEqualSlices(u8, &whole, &ours);
+
+        // HMAC over it, keys either side of a block: a longer key is
+        // hashed first, which is the one path through `hash` HMAC takes.
+        const Hmac = std.crypto.auth.hmac.Hmac;
+        for ([_]usize{ 0, 13, Ours.block_length, Ours.block_length + 1, 200 }) |key_length| {
+            var ours_mac: [Ours.digest_length]u8 = undefined;
+            var theirs_mac: [Std.digest_length]u8 = undefined;
+            Hmac(Ours).create(&ours_mac, &input, input[0..key_length]);
+            Hmac(Std).create(&theirs_mac, &input, input[0..key_length]);
+            try std.testing.expectEqualSlices(u8, &theirs_mac, &ours_mac);
         }
     }
 }

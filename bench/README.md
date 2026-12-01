@@ -504,6 +504,17 @@ spends ten minutes reading it instead of a day re-deriving it.
 - rustls numbers are for 0.23.43 over aws-lc-rs 1.18.0, pinned in
   `bench/rustls-bench/Cargo.lock`. A version bump invalidates the table
   above and not the harness.
+- Built for this CPU (`zig build`'s default `-Dcpu=native`), which is not
+  what an embedder ships. Code that picks its instructions at compile
+  time gets this machine's best there and a release's baseline elsewhere.
+  That gap was the transcript's SHA-2, std's until DESIGN.md §2 moved it
+  to libcrypto. Built `-Dcpu=x86_64_v3`, as zoxy's release is, the
+  handshake went from 202.31 µs to 171.22 µs and resumption from
+  139.94 µs to 104.50 µs, within 1% of native on both. Native itself did
+  not move. Those figures are best-of-bests over five interleaved runs:
+  another job shared the machine, and the AEAD and X25519 rows, which
+  hash nothing, agreed within 4% across every build. To price a change
+  as it ships, pass the release's `-Dcpu` to `zig build` here too.
 
 ## Layout
 

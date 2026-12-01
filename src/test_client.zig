@@ -195,7 +195,7 @@ pub fn TestClient(comptime suite: CipherSuite) type {
                 .x25519_private = x25519_private.*,
                 .scalar_storage = x25519_private.* ++ x25519_private[0..16].*,
                 .state = .awaiting_server_hello,
-                .transcript = .empty,
+                .transcript = .init(),
                 .schedule = null,
                 .client_handshake_traffic = undefined,
                 .early_send = null,
@@ -604,7 +604,7 @@ pub fn TestClient(comptime suite: CipherSuite) type {
             assert(self.transcript.messages_seen == 1);
             var ch1_hash: [hash_bytes]u8 = undefined;
             Hash.hash(self.hello_storage[0..self.hello_bytes], &ch1_hash, .{});
-            self.transcript = .empty;
+            self.transcript = .init();
             const synthetic = [handshake.header_bytes]u8{ 254, 0, 0, hash_bytes };
             self.transcript.state.update(&synthetic);
             self.transcript.state.update(&ch1_hash);

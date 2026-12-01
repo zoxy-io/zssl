@@ -24,7 +24,14 @@ pub fn Transcript(comptime Hash: type) type {
         /// assertion instead of silence.
         pub const messages_max: u32 = 32;
 
-        pub const empty: Self = .{ .state = Hash.init(.{}), .messages_seen = 0 };
+        /// A function, not a constant: the suites' hash is libcrypto's
+        /// (DESIGN.md §2), and a C call cannot run at comptime.
+        pub fn init() Self {
+            comptime assert(Hash.digest_length == 32 or Hash.digest_length == 48);
+            const self: Self = .{ .state = Hash.init(.{}), .messages_seen = 0 };
+            assert(self.messages_seen == 0);
+            return self;
+        }
 
         /// Absorb one complete handshake message, header included.
         pub fn update(self: *Self, message: []const u8) void {
@@ -74,9 +81,13 @@ pub fn Transcript(comptime Hash: type) type {
     };
 }
 
+/// The transcripts below run over the hash the suites ship
+/// (libcrypto's, DESIGN.md §2), and std's SHA-256 is the oracle.
+const ShippedSha256 = @import("cipher_suite.zig").CipherSuite.HashType(.aes_128_gcm_sha256);
+
 test "empty transcript hashes like the empty string" {
     const Sha256 = std.crypto.hash.sha2.Sha256;
-    const transcript: Transcript(Sha256) = .empty;
+    const transcript: Transcript(ShippedSha256) = .init();
     var expected: [32]u8 = undefined;
     Sha256.hash(&.{}, &expected, .{});
     try std.testing.expectEqualSlices(u8, &expected, &transcript.currentHash());
@@ -85,7 +96,7 @@ test "empty transcript hashes like the empty string" {
 test "hashWith covers the prefix and the tail, absorbing neither" {
     const Sha256 = std.crypto.hash.sha2.Sha256;
     const vectors = @import("rfc8448_vectors.zig");
-    var transcript: Transcript(Sha256) = .empty;
+    var transcript: Transcript(ShippedSha256) = .init();
     // With nothing absorbed it is the tail's own hash — the first
     // ClientHello's binder, where §4.4.1 has added nothing yet.
     var bare: [32]u8 = undefined;
@@ -107,9 +118,13 @@ test "hashWith covers the prefix and the tail, absorbing neither" {
 test "currentHash is a snapshot, not a finalization" {
     const Sha256 = std.crypto.hash.sha2.Sha256;
     const vectors = @import("rfc8448_vectors.zig");
-    var transcript: Transcript(Sha256) = .empty;
+    var transcript: Transcript(ShippedSha256) = .init();
     transcript.update(&vectors.client_hello);
     const after_hello = transcript.currentHash();
+    // And it is the oracle's hash of the same bytes.
+    var expected: [32]u8 = undefined;
+    Sha256.hash(&vectors.client_hello, &expected, .{});
+    try std.testing.expectEqualSlices(u8, &expected, &after_hello);
     // A second read answers the same bytes, and the state still advances.
     try std.testing.expectEqualSlices(u8, &after_hello, &transcript.currentHash());
     transcript.update(&vectors.server_hello);

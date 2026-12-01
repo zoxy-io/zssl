@@ -3,7 +3,9 @@
 //! Pure Zig over `std.crypto` HMAC — the primitives policy draws its line
 //! at constant-time *asymmetric* and AEAD work (those go to libcrypto);
 //! HMAC-SHA2 over public-length inputs is not where the sharp edges are,
-//! and this is the choice ztls made and zoxy audited.
+//! and this is the choice ztls made and zoxy audited. Only the SHA-2
+//! compression underneath is libcrypto's (`backend.Sha256`/`Sha384`),
+//! for speed rather than trust: DESIGN.md §2.
 //!
 //! Every RFC 8446 use of Expand-Label asks for at most one hash block of
 //! output (keys are 16 or 32 bytes, IVs 12, derived secrets and finished
@@ -13,6 +15,8 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+
+const backend = @import("crypto/backend_openssl.zig");
 
 /// The longest label RFC 8446 defines is "res binder"/"c ap traffic"-class;
 /// "e exp master" at 12 bytes is the maximum. Headroom to 18 admits every
@@ -183,8 +187,8 @@ pub fn Hkdf(comptime Hash: type) type {
     };
 }
 
-pub const HkdfSha256 = Hkdf(std.crypto.hash.sha2.Sha256);
-pub const HkdfSha384 = Hkdf(std.crypto.hash.sha2.Sha384);
+pub const HkdfSha256 = Hkdf(backend.Sha256);
+pub const HkdfSha384 = Hkdf(backend.Sha384);
 
 test "extract matches RFC 8448 early secret" {
     // Early secret = Extract(salt: 0, ikm: 32 zero bytes) — RFC 8448 §3.

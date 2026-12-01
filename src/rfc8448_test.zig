@@ -24,7 +24,7 @@ test "the full §3 key ladder, byte for byte" {
     var schedule = Schedule.initEarly(null);
     try testing.expectEqualSlices(u8, &vectors.early_secret, &schedule.secret);
 
-    var transcript: Transcript = .empty;
+    var transcript: Transcript = .init();
     transcript.update(&vectors.client_hello);
     transcript.update(&vectors.server_hello);
 

@@ -2382,9 +2382,9 @@ const Ladder = union(CipherSuite) {
 
     fn initFor(suite: CipherSuite) Ladder {
         return switch (suite) {
-            .aes_128_gcm_sha256 => .{ .aes_128_gcm_sha256 = .empty },
-            .aes_256_gcm_sha384 => .{ .aes_256_gcm_sha384 = .empty },
-            .chacha20_poly1305_sha256 => .{ .chacha20_poly1305_sha256 = .empty },
+            .aes_128_gcm_sha256 => .{ .aes_128_gcm_sha256 = .init() },
+            .aes_256_gcm_sha384 => .{ .aes_256_gcm_sha384 = .init() },
+            .chacha20_poly1305_sha256 => .{ .chacha20_poly1305_sha256 = .init() },
         };
     }
 };
@@ -2420,19 +2420,26 @@ fn ArmOf(comptime suite: CipherSuite) type {
 
         const Self = @This();
 
-        pub const empty: Self = .{
-            .transcript = .empty,
-            .schedule = null,
-            .client_handshake_traffic = undefined,
-            .server_handshake_traffic = undefined,
-            .exporter_master = undefined,
-            .resumption_master = undefined,
-            .client_application_traffic = undefined,
-            .server_application_traffic = undefined,
-            .recv = null,
-            .send = null,
-            .session = null,
-        };
+        /// A function, not a constant: the transcript's hash is
+        /// libcrypto's (DESIGN.md §2), and a C call cannot run at comptime.
+        pub fn init() Self {
+            const self: Self = .{
+                .transcript = .init(),
+                .schedule = null,
+                .client_handshake_traffic = undefined,
+                .server_handshake_traffic = undefined,
+                .exporter_master = undefined,
+                .resumption_master = undefined,
+                .client_application_traffic = undefined,
+                .server_application_traffic = undefined,
+                .recv = null,
+                .send = null,
+                .session = null,
+            };
+            assert(self.schedule == null);
+            assert(self.session == null);
+            return self;
+        }
 
         fn deinit(self: *Self) void {
             if (self.recv) |*protector| protector.deinit();
