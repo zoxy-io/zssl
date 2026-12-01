@@ -233,13 +233,27 @@ arm as an error — the honest answer, and one line.
 The protocol state machine — where TLS CVEs live — is Zig in this tree.
 Constant-time primitives — AEAD, X25519, ECDSA — are libcrypto's, the
 most-watched assembly on earth. HKDF, HMAC, and the transcript hash are
-pure Zig over `std.crypto`: hashing public-length data is not where the
-sharp edges are, and this is the same line ztls drew and zoxy audited.
-So is verifying a peer's **RSA-PSS** — a public-length message against a
-public key is not where the constant-time argument bites either.
+Zig, `std.crypto`'s HMAC among them: hashing public-length data is not
+where the sharp edges are, and this is the same line ztls drew and zoxy
+audited. So is verifying a peer's **RSA-PSS** — a public-length message
+against a public key is not where the constant-time argument bites either.
 ECDSA verification sat on the same side of the line until `bench/` priced
 the difference and moved it; RSA-PSS has not been priced, and moving it
 on the strength of another primitive's number would be guessing.
+
+The SHA-2 compression under HKDF, HMAC and the transcript moved the same
+way, for speed and not for trust (`backend.Sha256`/`Sha384`). std picks
+its SHA-NI or ARMv8 SHA2 code at *compile* time from the target's CPU
+features. A release built for a baseline CPU cannot name them: zoxy
+ships `x86_64_v3` and generic aarch64, and Intel parts before Ice Lake
+have no SHA-NI. So every handshake hashed in scalar code, on every
+machine. libcrypto picks from cpuid at run time. `bench/` priced it on an
+`x86_64_v3` build: `handshake_full` 202 → 171 µs and `handshake_resume`
+140 → 105 µs, which is exactly what a `-Dcpu=native` build already got,
+and the native build itself did not move. The low-level `SHA256_*` calls
+are used rather than `EVP_Digest*`, because their state copies by value,
+which is how the transcript snapshots itself, and costs no allocation.
+RSA-PSS verification still hashes through std; it is unpriced, as above.
 
 **One backend, on purpose.** OpenSSL is the only libcrypto family member
 with `CRYPTO_set_mem_functions`, and that hook is what makes a

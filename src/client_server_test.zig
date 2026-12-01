@@ -460,7 +460,7 @@ fn serverFlightProtector(
     var shared: [32]u8 = undefined;
     try backend.x25519Shared(client_private, server_public, &shared);
 
-    var script: transcript.Transcript(std.crypto.hash.sha2.Sha256) = .empty;
+    var script: transcript.Transcript(std.crypto.hash.sha2.Sha256) = .init();
     script.update(client_hello_record[record.header_bytes..]);
     script.update(server_hello);
     var schedule = Schedule.initEarly(null);

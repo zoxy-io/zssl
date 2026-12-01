@@ -68,7 +68,7 @@ test "§4 vectors: the binder chain, truncation arithmetic, and the PSK ladder" 
     var shared: [32]u8 = undefined;
     try backend.x25519Shared(&vectors.resumed_client_x25519_private, &vectors.resumed_server_x25519_public, &shared);
     try testing.expectEqualSlices(u8, &vectors.resumed_ecdhe_shared, &shared);
-    var transcript: @import("transcript.zig").Transcript(Sha256) = .empty;
+    var transcript: @import("transcript.zig").Transcript(Sha256) = .init();
     transcript.update(&vectors.resumed_client_hello);
     transcript.update(&vectors.resumed_server_hello);
     schedule.advanceToHandshake(&shared);

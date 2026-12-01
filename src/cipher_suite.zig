@@ -7,6 +7,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 
+const backend = @import("crypto/backend_openssl.zig");
+
 /// Every suite carries the same AEAD shape: a 12-byte per-record nonce and
 /// a 16-byte tag (RFC 8446 §5.2-§5.3).
 pub const nonce_bytes: u8 = 12;
@@ -67,11 +69,12 @@ pub const CipherSuite = enum(u16) {
 
     /// The transcript/HKDF hash function behind the suite, as a type — a
     /// comptime fact, because the key schedule is instantiated per hash.
+    /// libcrypto's SHA-2 behind std's interface (DESIGN.md §2).
     pub fn HashType(comptime suite: CipherSuite) type {
         return switch (suite) {
-            .aes_128_gcm_sha256 => std.crypto.hash.sha2.Sha256,
-            .aes_256_gcm_sha384 => std.crypto.hash.sha2.Sha384,
-            .chacha20_poly1305_sha256 => std.crypto.hash.sha2.Sha256,
+            .aes_128_gcm_sha256 => backend.Sha256,
+            .aes_256_gcm_sha384 => backend.Sha384,
+            .chacha20_poly1305_sha256 => backend.Sha256,
         };
     }
 };
