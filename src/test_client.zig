@@ -187,10 +187,18 @@ pub fn TestClient(comptime suite: CipherSuite) type {
             return self.scalar_storage[0..wanted];
         }
 
-        pub fn init(x25519_private: *const [32]u8, options: *const Options) Self {
+        /// In place, through an out-pointer, because the client points
+        /// into itself: `records` and `assembler` are views of its own
+        /// storage. Returning one by value left both pointing into the
+        /// dead frame of `init`, which worked only while nothing reused
+        /// that stack. In ReleaseSafe `undefined` is written as 0xaa, so
+        /// the first callee with a larger frame turns the ServerHello the
+        /// client reads back into 0xaa bytes (TIGER_STYLE: in-place init
+        /// for pointer stability).
+        pub fn init(client: *Self, x25519_private: *const [32]u8, options: *const Options) void {
             assert(options.session_id.len <= 32);
             assert(!std.mem.allEqual(u8, x25519_private, 0));
-            var client: Self = .{
+            client.* = .{
                 .options = options.*,
                 .x25519_private = x25519_private.*,
                 .scalar_storage = x25519_private.* ++ x25519_private[0..16].*,
@@ -224,7 +232,7 @@ pub fn TestClient(comptime suite: CipherSuite) type {
             };
             client.records = record_buffer.RecordBuffer.init(&client.records_storage);
             client.assembler = handshake.Assembler.init(&client.assembler_storage);
-            return client;
+            assert(client.state == .awaiting_server_hello);
         }
 
         pub fn deinit(self: *Self) void {

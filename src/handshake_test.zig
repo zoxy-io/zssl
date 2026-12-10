@@ -83,7 +83,8 @@ test "full 1-RTT: ALPN, app data both ways, kTLS export, clean close" {
     var harness: Harness = undefined;
     try harness.init(&.{"http/1.1"});
     defer harness.deinit();
-    var client = Client.init(&client_x25519_private, &.{
+    var client: Client = undefined;
+    client.init(&client_x25519_private, &.{
         .session_id = &@as([32]u8, @splat(0xab)),
         .alpn = "http/1.1",
         .server_name = "spike.zoxy.test",
@@ -145,7 +146,8 @@ test "a ClientHello fragmented across three records reassembles" {
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
-    var client = Client.init(&client_x25519_private, &.{});
+    var client: Client = undefined;
+    client.init(&client_x25519_private, &.{});
     defer client.deinit();
     var client_out: [2 * record.wire_record_bytes_max]u8 = undefined;
     var server_out: [2 * record.wire_record_bytes_max]u8 = undefined;
@@ -189,7 +191,8 @@ test "HelloRetryRequest: no usable share, retry, complete" {
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
-    var client = Client.init(&client_x25519_private, &.{
+    var client: Client = undefined;
+    client.init(&client_x25519_private, &.{
         .offer_x25519_share = false,
         .offer_unsupported_decoy = true,
     });
@@ -224,7 +227,8 @@ test "failure paths fail closed" {
         var harness: Harness = undefined;
         try harness.init(&.{});
         defer harness.deinit();
-        var client = Client.init(&client_x25519_private, &.{ .suites_wire = &.{ 0xc0, 0x2f } });
+        var client: Client = undefined;
+        client.init(&client_x25519_private, &.{ .suites_wire = &.{ 0xc0, 0x2f } });
         defer client.deinit();
         const hello = client.helloRecord(&client_out);
         try testing.expectError(error.HandshakeFailure, harness.server.handleRecord(hello, &server_out));
@@ -236,7 +240,8 @@ test "failure paths fail closed" {
         var harness: Harness = undefined;
         try harness.init(&.{"http/1.1"});
         defer harness.deinit();
-        var client = Client.init(&client_x25519_private, &.{ .alpn = "h2" });
+        var client: Client = undefined;
+        client.init(&client_x25519_private, &.{ .alpn = "h2" });
         defer client.deinit();
         const hello = client.helloRecord(&client_out);
         try testing.expectError(error.NoApplicationProtocol, harness.server.handleRecord(hello, &server_out));
@@ -251,7 +256,8 @@ test "failure paths fail closed" {
         var harness: Harness = undefined;
         try harness.init(&.{"http/1.1"});
         defer harness.deinit();
-        var client = Client.init(&client_x25519_private, &.{ .alpn = "http/1.1", .alpn_decoys = 19 });
+        var client: Client = undefined;
+        client.init(&client_x25519_private, &.{ .alpn = "http/1.1", .alpn_decoys = 19 });
         defer client.deinit();
         const hello = client.helloRecord(&client_out);
         const flight = (try harness.server.handleRecord(hello, &server_out)).?;
@@ -264,7 +270,8 @@ test "failure paths fail closed" {
         var harness: Harness = undefined;
         try harness.init(&.{});
         defer harness.deinit();
-        var client = Client.init(&client_x25519_private, &.{ .send_change_cipher_spec = false });
+        var client: Client = undefined;
+        client.init(&client_x25519_private, &.{ .send_change_cipher_spec = false });
         defer client.deinit();
         const hello = client.helloRecord(&client_out);
         const flight = (try harness.server.handleRecord(hello, &server_out)).?;
@@ -285,14 +292,16 @@ test "failure paths fail closed" {
         var harness: Harness = undefined;
         try harness.init(&.{});
         defer harness.deinit();
-        var client = Client.init(&client_x25519_private, &.{});
+        var client: Client = undefined;
+        client.init(&client_x25519_private, &.{});
         defer client.deinit();
         const hello = client.helloRecord(&client_out);
         const flight = (try harness.server.handleRecord(hello, &server_out)).?;
         const reply = try client.absorb(flight.send, &client_out);
         const done = try feedRecords(&harness.server, reply.connected, &server_out);
         try testing.expectEqual(std.meta.activeTag(done), .connected);
-        var second = Client.init(&client_x25519_private, &.{});
+        var second: Client = undefined;
+        second.init(&client_x25519_private, &.{});
         defer second.deinit();
         const replay = second.helloRecord(&client_out);
         try testing.expectError(error.UnexpectedMessage, harness.server.handleRecord(replay, &server_out));
@@ -308,7 +317,8 @@ test "the server negotiates whichever group the client offers a share for" {
         var harness: Harness = undefined;
         try harness.init(&.{});
         defer harness.deinit();
-        var client = Client.init(&client_x25519_private, &.{ .group = group });
+        var client: Client = undefined;
+        client.init(&client_x25519_private, &.{ .group = group });
         defer client.deinit();
 
         var client_out: [2 * record.wire_record_bytes_max]u8 = undefined;
@@ -336,7 +346,8 @@ test "a share whose point is not on the curve is refused, not negotiated" {
     // A P-256 group with a garbage point: the length is right, so the
     // parser admits it and the refusal has to come from the key
     // exchange itself (§4.2.8.2).
-    var client = Client.init(&client_x25519_private, &.{
+    var client: Client = undefined;
+    client.init(&client_x25519_private, &.{
         .offer_x25519_share = false,
         .offer_bogus_p256_share = true,
     });
@@ -367,7 +378,8 @@ test "§9.2: an omitted key_share is missing_extension, an empty one is a retry"
         var harness: Harness = undefined;
         try harness.init(&.{});
         defer harness.deinit();
-        var client = Client.init(&client_x25519_private, &.{ .omit_key_share = true });
+        var client: Client = undefined;
+        client.init(&client_x25519_private, &.{ .omit_key_share = true });
         defer client.deinit();
         try testing.expectError(
             error.MissingExtension,
@@ -381,7 +393,8 @@ test "§9.2: an omitted key_share is missing_extension, an empty one is a retry"
         var harness: Harness = undefined;
         try harness.init(&.{});
         defer harness.deinit();
-        var client = Client.init(&client_x25519_private, &.{
+        var client: Client = undefined;
+        client.init(&client_x25519_private, &.{
             .offer_x25519_share = false,
             .offer_unsupported_decoy = true,
         });
@@ -462,7 +475,8 @@ test "§4.2.9 and §4.6.1: psk_key_exchange_modes gates both the offer and the t
         ticket.nonce[0] = 0x01;
         @memcpy(ticket.ticket[0..4], "psk!");
         @memset(ticket.psk[0..32], 0x5a);
-        var client = Client.init(&client_x25519_private, &.{
+        var client: Client = undefined;
+        client.init(&client_x25519_private, &.{
             .resume_with = &ticket,
             .omit_psk_modes = true,
         });
@@ -488,7 +502,8 @@ test "§4.2.9 and §4.6.1: psk_key_exchange_modes gates both the offer and the t
         var harness: Harness = undefined;
         try harness.init(&.{});
         defer harness.deinit();
-        var client = Client.init(&client_x25519_private, &.{ .psk_mode_byte = 0x1a });
+        var client: Client = undefined;
+        client.init(&client_x25519_private, &.{ .psk_mode_byte = 0x1a });
         defer client.deinit();
 
         const flight = (try harness.server.handleRecord(client.helloRecord(&client_out), &server_out)).?;
@@ -503,7 +518,8 @@ test "§4.2.9 and §4.6.1: psk_key_exchange_modes gates both the offer and the t
             var permissive: Harness = undefined;
             try permissive.init(&.{});
             defer permissive.deinit();
-            var bare = Client.init(&client_x25519_private, &.{ .omit_psk_modes = true });
+            var bare: Client = undefined;
+            bare.init(&client_x25519_private, &.{ .omit_psk_modes = true });
             defer bare.deinit();
             var out: [2 * record.wire_record_bytes_max]u8 = undefined;
             var scratch: [2 * record.wire_record_bytes_max]u8 = undefined;
@@ -550,7 +566,8 @@ test "§4.2.10: early data we declined is skipped, and the handshake completes" 
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
-    var client = Client.init(&client_x25519_private, &.{ .offer_early_data = true });
+    var client: Client = undefined;
+    client.init(&client_x25519_private, &.{ .offer_early_data = true });
     defer client.deinit();
 
     const flight = (try harness.server.handleRecord(client.helloRecord(&client_out), &server_out)).?;
@@ -589,7 +606,8 @@ test "§4.2.10: more skipped early data than the ceiling ends the connection" {
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
-    var client = Client.init(&client_x25519_private, &.{ .offer_early_data = true });
+    var client: Client = undefined;
+    client.init(&client_x25519_private, &.{ .offer_early_data = true });
     defer client.deinit();
     _ = (try harness.server.handleRecord(client.helloRecord(&client_out), &server_out)).?;
 
@@ -621,7 +639,8 @@ test "§4.2.10: an empty early-data record spends the budget too" {
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
-    var client = Client.init(&client_x25519_private, &.{ .offer_early_data = true });
+    var client: Client = undefined;
+    client.init(&client_x25519_private, &.{ .offer_early_data = true });
     defer client.deinit();
     _ = (try harness.server.handleRecord(client.helloRecord(&client_out), &server_out)).?;
 
@@ -656,7 +675,8 @@ test "§4.2.10: early_data carries no body in a ClientHello, and none on a retry
         var harness: Harness = undefined;
         try harness.init(&.{});
         defer harness.deinit();
-        var client = Client.init(&client_x25519_private, &.{
+        var client: Client = undefined;
+        client.init(&client_x25519_private, &.{
             .offer_early_data = true,
             .early_data_body_bytes = 1,
         });
@@ -675,7 +695,8 @@ test "§4.2.10: early_data carries no body in a ClientHello, and none on a retry
         var harness: Harness = undefined;
         try harness.init(&.{});
         defer harness.deinit();
-        var client = Client.init(&client_x25519_private, &.{
+        var client: Client = undefined;
+        client.init(&client_x25519_private, &.{
             .offer_x25519_share = false,
             .offer_early_data = true,
         });
@@ -704,7 +725,8 @@ test "§4.3.2: the server asks for a certificate, and §4.4.2.1 decides what a r
         try harness.initWith(&.{"http/1.1"}, .{ .require = case.require });
         defer harness.deinit();
 
-        var client = Client.init(&client_x25519_private, &.{ .alpn = "http/1.1" });
+        var client: Client = undefined;
+        client.init(&client_x25519_private, &.{ .alpn = "http/1.1" });
         defer client.deinit();
         var client_out: [2 * record.wire_record_bytes_max]u8 = undefined;
         var server_out: [2 * record.wire_record_bytes_max]u8 = undefined;
@@ -744,7 +766,8 @@ test "§4.3.2: no CertificateRequest unless the embedder asked for one" {
     try harness.init(&.{"http/1.1"});
     defer harness.deinit();
 
-    var client = Client.init(&client_x25519_private, &.{ .alpn = "http/1.1" });
+    var client: Client = undefined;
+    client.init(&client_x25519_private, &.{ .alpn = "http/1.1" });
     defer client.deinit();
     var client_out: [2 * record.wire_record_bytes_max]u8 = undefined;
     var server_out: [2 * record.wire_record_bytes_max]u8 = undefined;
@@ -775,7 +798,8 @@ test "§4.4: one CertificateVerify per flight, and the count is not the peer's" 
     });
     defer harness.deinit();
 
-    var client = Client.init(&client_x25519_private, &.{
+    var client: Client = undefined;
+    client.init(&client_x25519_private, &.{
         .alpn = "http/1.1",
         .certificate_verifies = 2,
     });

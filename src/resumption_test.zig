@@ -264,7 +264,8 @@ test "resumption end to end: tickets out, PSK session up, no certificate" {
     var first: Harness = undefined;
     try first.init(null);
     defer first.deinit();
-    var client_one = Client.init(&client_x25519_private, &.{});
+    var client_one: Client = undefined;
+    client_one.init(&client_x25519_private, &.{});
     defer client_one.deinit();
     try completeHandshake(&first.server, &client_one);
     try testing.expect(!first.server.resumed);
@@ -298,7 +299,8 @@ test "resumption end to end: tickets out, PSK session up, no certificate" {
     var second: Harness = undefined;
     try second.init(&store);
     defer second.deinit();
-    var client_two = Client.init(&client_x25519_private, &.{
+    var client_two: Client = undefined;
+    client_two.init(&client_x25519_private, &.{
         .resume_with = &client_one.tickets[0],
     });
     defer client_two.deinit();
@@ -504,7 +506,8 @@ test "§4.2.11.2: an external PSK is accepted under the ext binder label" {
     @memcpy(offer.ticket[0..ExternalStore.identity.len], ExternalStore.identity);
     @memcpy(offer.psk[0..ExternalStore.secret.len], &ExternalStore.secret);
 
-    var client = Client.init(&client_x25519_private, &.{ .resume_with = &offer });
+    var client: Client = undefined;
+    client.init(&client_x25519_private, &.{ .resume_with = &offer });
     defer client.deinit();
     try completeHandshake(&harness.server, &client);
 
@@ -548,7 +551,8 @@ test "an external PSK offered under the resumption label is refused" {
     @memcpy(offer.ticket[0..ExternalStore.identity.len], ExternalStore.identity);
     @memcpy(offer.psk[0..ExternalStore.secret.len], &ExternalStore.secret);
 
-    var client = Client.init(&client_x25519_private, &.{ .resume_with = &offer });
+    var client: Client = undefined;
+    client.init(&client_x25519_private, &.{ .resume_with = &offer });
     defer client.deinit();
     var client_out: [2 * record.wire_record_bytes_max]u8 = undefined;
     var server_out: [2 * record.wire_record_bytes_max]u8 = undefined;
@@ -564,7 +568,8 @@ test "resumption failure paths: bad binder is fatal, unknown ticket falls back" 
     var seed: Harness = undefined;
     try seed.init(null);
     defer seed.deinit();
-    var client_seed = Client.init(&client_x25519_private, &.{});
+    var client_seed: Client = undefined;
+    client_seed.init(&client_x25519_private, &.{});
     defer client_seed.deinit();
     try completeHandshake(&seed.server, &client_seed);
     var psk_buffer: [cipher_suite.hash_bytes_max]u8 = undefined;
@@ -585,7 +590,8 @@ test "resumption failure paths: bad binder is fatal, unknown ticket falls back" 
         var harness: Harness = undefined;
         try harness.init(&store);
         defer harness.deinit();
-        var client = Client.init(&client_x25519_private, &.{
+        var client: Client = undefined;
+        client.init(&client_x25519_private, &.{
             .resume_with = &client_seed.tickets[0],
             .corrupt_binder = true,
         });
@@ -603,7 +609,8 @@ test "resumption failure paths: bad binder is fatal, unknown ticket falls back" 
         var harness: Harness = undefined;
         try harness.init(&empty_store);
         defer harness.deinit();
-        var client = Client.init(&client_x25519_private, &.{
+        var client: Client = undefined;
+        client.init(&client_x25519_private, &.{
             .resume_with = &client_seed.tickets[0],
         });
         defer client.deinit();
@@ -618,7 +625,8 @@ test "resumption failure paths: bad binder is fatal, unknown ticket falls back" 
         var harness: Harness = undefined;
         try harness.init(&store);
         defer harness.deinit();
-        var client = Client.init(&client_x25519_private, &.{
+        var client: Client = undefined;
+        client.init(&client_x25519_private, &.{
             .resume_with = &client_seed.tickets[0],
             .psk_mode_byte = 0x00,
         });
@@ -715,7 +723,8 @@ test "§4.6.1: an expired ticket falls back to a full handshake, not an error" {
         @memcpy(ticket.psk[0..psk.len], &psk);
         @memcpy(ticket.ticket[0..6], "ticket");
 
-        var client = Client.init(&client_x25519_private, &.{ .resume_with = &ticket });
+        var client: Client = undefined;
+        client.init(&client_x25519_private, &.{ .resume_with = &ticket });
         defer client.deinit();
         const flight = (try harness.server.handleRecord(
             client.helloRecord(&client_out),
@@ -812,7 +821,8 @@ test "§4.2.10 end to end: early data is accepted, read, and the session complet
     harness.server.config.strike_register = &register;
 
     var ticket = EarlyDataFixture.ticket();
-    var client = Client.init(&client_x25519_private, &.{
+    var client: Client = undefined;
+    client.init(&client_x25519_private, &.{
         .resume_with = &ticket,
         .offer_early_data = true,
     });
@@ -895,7 +905,8 @@ fn earlyDataAccepted(options: struct {
     harness.server.config.alpn_protocols = options.server_alpn;
 
     var ticket = EarlyDataFixture.ticket();
-    var client = Client.init(&client_x25519_private, &.{
+    var client: Client = undefined;
+    client.init(&client_x25519_private, &.{
         .resume_with = &ticket,
         .offer_early_data = true,
         .psk_decoy_first = options.decoy_first,
@@ -1054,7 +1065,8 @@ test "§4.6.1: early data past the ticket's own limit ends the connection" {
     harness.server.config.strike_register = &register;
 
     var ticket = EarlyDataFixture.ticket();
-    var client = Client.init(&client_x25519_private, &.{
+    var client: Client = undefined;
+    client.init(&client_x25519_private, &.{
         .resume_with = &ticket,
         .offer_early_data = true,
     });
@@ -1089,7 +1101,8 @@ test "§4.6.1: a ticket advertises how much early data it permits" {
     var harness: Harness = undefined;
     try harness.init(&store);
     defer harness.deinit();
-    var client = Client.init(&client_x25519_private, &.{});
+    var client: Client = undefined;
+    client.init(&client_x25519_private, &.{});
     defer client.deinit();
     try completeHandshake(&harness.server, &client);
 
@@ -1502,7 +1515,8 @@ test "§4.3.2: a resumed handshake refuses a certificate nobody asked for" {
     var first: Harness = undefined;
     try first.initWithClientAuth(&store, .{ .require = false });
     defer first.deinit();
-    var client_one = Client.init(&client_x25519_private, &.{});
+    var client_one: Client = undefined;
+    client_one.init(&client_x25519_private, &.{});
     defer client_one.deinit();
     try completeHandshake(&first.server, &client_one);
 
@@ -1524,7 +1538,8 @@ test "§4.3.2: a resumed handshake refuses a certificate nobody asked for" {
     var second: Harness = undefined;
     try second.initWithClientAuth(&store, .{ .require = false });
     defer second.deinit();
-    var client_two = Client.init(&client_x25519_private, &.{
+    var client_two: Client = undefined;
+    client_two.init(&client_x25519_private, &.{
         .resume_with = &client_one.tickets[0],
         .volunteer_certificate = true,
     });
