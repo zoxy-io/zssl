@@ -40,10 +40,13 @@ pub const change_cipher_spec_record = [6]u8{ 0x14, 0x03, 0x03, 0x00, 0x01, 0x01 
 
 /// A ServerHello needs ~90 bytes plus the session echo and the key
 /// share, and the share is the part that moves: 32 bytes for x25519, 97
-/// for secp384r1's uncompressed point. Sized for the largest group so
-/// the buffer does not depend on what the client offered; the flight
-/// encoders below all assert against their real need.
-pub const server_hello_bytes_max: u16 = 224;
+/// for secp384r1's uncompressed point, 1120 for X25519MLKEM768's
+/// ciphertext and X25519 share (RFC 10024 §4.2). Sized for the largest
+/// group so the buffer does not depend on what the client offered; the
+/// flight encoders below all assert against their real need. The fixed
+/// part is the 127 bytes this constant carried beside a 97-byte share
+/// before the hybrid, unchanged.
+pub const server_hello_bytes_max: u16 = 127 + client_hello.server_share_bytes_max;
 
 pub fn serverHello(
     out: []u8,
@@ -56,8 +59,10 @@ pub fn serverHello(
 ) []const u8 {
     assert(out.len >= server_hello_bytes_max);
     assert(session_echo.len <= 32);
-    // The share's length is the group's, not the caller's to choose.
-    assert(key_share_public.len == client_hello.groupShareBytes(key_share_group).?);
+    // The share's length is the group's, not the caller's to choose —
+    // and the *server's* length for it, which for a KEM is not the
+    // client's.
+    assert(key_share_public.len == client_hello.serverShareBytes(key_share_group).?);
     if (selected_psk) |index| assert(index < client_hello.psk_identities_max);
     var builder = wire.Builder.init(out);
     const message = handshake.beginMessage(&builder, .server_hello);
@@ -413,6 +418,26 @@ test "serverHello with a selected PSK reproduces the §4 traced bytes" {
         0,
     );
     try std.testing.expectEqualSlices(u8, &vectors.resumed_server_hello, encoded);
+}
+
+test "a maximal ServerHello fits its own buffer" {
+    // Everything that moves, at once: the hybrid's 1120-byte share beside
+    // a full session echo and a PSK selection. The assertion inside
+    // `serverHello` would fire first; this says by how much it fits, so
+    // the next field has a number to spend rather than a cliff.
+    var out: [server_hello_bytes_max]u8 = undefined;
+    const share: [client_hello.server_share_bytes_max]u8 = @splat(0x5b);
+    const encoded = serverHello(
+        &out,
+        &@as([32]u8, @splat(0x01)),
+        &@as([32]u8, @splat(0xee)),
+        .aes_256_gcm_sha384,
+        client_hello.group_x25519_mlkem768,
+        &share,
+        0,
+    );
+    try std.testing.expect(encoded.len <= server_hello_bytes_max);
+    try std.testing.expect(server_hello_bytes_max - encoded.len < 64);
 }
 
 test "helloRetryRequest carries the §4.1.3 magic and the demanded group" {

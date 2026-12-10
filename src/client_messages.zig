@@ -53,7 +53,46 @@ pub const signature_schemes_default = [_]backend.SignatureScheme{
 /// Plus a QUIC hello's transport parameters at their cap, on top rather
 /// than out of the identity's share: they are ours and not a peer's, so
 /// they have no business shrinking the ticket a TCP client may resume.
-pub const hello_bytes_max: u16 = 5120 + transport_parameters_extension_bytes_max;
+/// And plus what two key shares — the hybrid's 1216 bytes among them —
+/// add over the one P-384 share the 5120 was measured against, on top for
+/// the same reason.
+///
+/// Still one record: §5.1's 2^14 bounds a plaintext record, and
+/// `ClientHandshake` asserts at compile time that this fits under it. A
+/// QUIC hello is no different in kind — the transport splits CRYPTO
+/// bytes across as many Initial packets as it needs, and RFC 9001 §4.3
+/// already expects a ClientHello larger than one.
+pub const hello_bytes_max: u16 = 5120 + transport_parameters_extension_bytes_max + key_share_growth_bytes;
+
+/// How many shares a ClientHello carries at most: the first hello's
+/// `ClientHandshake.Config.key_shares`, a hybrid and a classical one by
+/// default. Two, because two is what lets a client offer X25519MLKEM768
+/// without paying a HelloRetryRequest round trip to every server that
+/// does not speak it — the classical share beside it is answered at
+/// once — and a third share would be bytes on every hello for a server
+/// shape that a retry already handles.
+pub const key_shares_max: u8 = 2;
+
+/// §4.2.8's `client_shares` at its widest: `key_shares_max` distinct
+/// groups, the two widest, each behind its group and length.
+const key_share_entries_bytes_max: u16 = blk: {
+    var widest: u16 = 0;
+    var second: u16 = 0;
+    for (client_hello.groups_supported) |group| {
+        const bytes = client_hello.clientShareBytes(group).?;
+        if (bytes > widest) {
+            second = widest;
+            widest = bytes;
+        } else {
+            second = @max(second, bytes);
+        }
+    }
+    break :blk key_shares_max * 4 + widest + second;
+};
+
+/// What the shares add over the single 97-byte P-384 entry the 5120
+/// above and the 768 below were derived against.
+const key_share_growth_bytes: u16 = key_share_entries_bytes_max - (4 + 97);
 
 /// RFC 9001 §8.2's extension at `quic.transport_parameters_bytes_max`:
 /// its type, its length, its body.
@@ -69,7 +108,7 @@ pub const cookie_bytes_max: u16 = 512;
 /// conservative against the ~700 the encoder actually writes, and
 /// `"a maximal ClientHello fits its own buffer"` below is the check
 /// rather than this comment.
-const fixed_bytes_max: u16 = 768 + transport_parameters_extension_bytes_max;
+const fixed_bytes_max: u16 = 768 + transport_parameters_extension_bytes_max + key_share_growth_bytes;
 
 /// The largest PSK identity a hello can carry, which is what bounds a
 /// ticket an embedder may offer back. Derived from what is left of the
@@ -79,11 +118,30 @@ const fixed_bytes_max: u16 = 768 + transport_parameters_extension_bytes_max;
 pub const psk_identity_bytes_max: u16 = hello_bytes_max - fixed_bytes_max - cookie_bytes_max;
 
 comptime {
-    // The transport parameters grow the buffer and the fixed part by the
-    // same amount, so the identity a TCP client may resume is the 3840
-    // octets it was before QUIC — pinned rather than claimed.
+    // The transport parameters and the key shares grow the buffer and the
+    // fixed part by the same amounts, so the identity a TCP client may
+    // resume is the 3840 octets it was before QUIC and before the hybrid
+    // — pinned rather than claimed.
     assert(psk_identity_bytes_max == 3840);
     assert(quic.transport_parameters_extension == 0x39);
+    // The two widest shares are the hybrid's and P-384's: the sum above
+    // is the hello a client sharing both would write.
+    assert(key_share_entries_bytes_max == 4 + 1216 + 4 + 97);
+}
+
+comptime {
+    // Two tables of the same sizes, on purpose: `client_hello` parses a
+    // peer's bytes by wire code point and knows nothing of the crypto,
+    // `backend.Group` is the crypto. They must agree for every group, per
+    // side, or a share the parser admitted would reach an assertion in
+    // the backend — which is a remote abort, not a refusal.
+    assert(client_hello.groups_supported.len == std.enums.values(backend.Group).len);
+    for (client_hello.groups_supported) |wire_group| {
+        const group = backend.Group.fromWire(wire_group).?;
+        assert(client_hello.clientShareBytes(wire_group).? == group.clientShareBytes());
+        assert(client_hello.serverShareBytes(wire_group).? == group.serverShareBytes());
+    }
+    assert(client_hello.server_share_bytes_max == backend.group_server_share_bytes_max);
 }
 
 /// ALPN offer caps. Four is what a client that speaks HTTP needs — `h2`
@@ -107,14 +165,14 @@ pub const PskParams = struct {
 pub const HelloParams = struct {
     random: *const [32]u8,
     session_id: []const u8,
-    /// The one group we send a share for, and that share. A second hello
-    /// after a HelloRetryRequest carries a different pair — §4.1.4 makes
-    /// the retry's whole purpose "send a share for the group I name", so
-    /// this cannot be fixed at x25519 the way it once was.
-    share_group: u16,
-    share_public: []const u8,
+    /// §4.2.8's `client_shares`, in the order they go on the wire: one or
+    /// two entries for distinct groups, each named in `groups`. A first
+    /// hello carries the embedder's `key_shares`; a second one after a
+    /// HelloRetryRequest naming a group carries exactly that one (§4.1.2),
+    /// and after a cookie-only retry the first hello's shares again.
+    shares: []const client_hello.KeyShareEntry,
     /// What `supported_groups` advertises, in preference order. Wider
-    /// than `share_group` on purpose: a client that advertises only what
+    /// than `shares` on purpose: a client that advertises only what
     /// it has already shared can never be sent a legal
     /// HelloRetryRequest, which is a way of being untestable as much as
     /// it is a way of being narrow (DESIGN.md §1).
@@ -155,7 +213,20 @@ pub fn clientHello(out: []u8, params: *const HelloParams) []const u8 {
     assert(params.cipher_suites.len >= 1);
     assert(params.cipher_suites.len <= cipher_suite.offer_max);
     assert(params.signature_schemes.len >= 1);
-    assert(params.share_public.len >= 1);
+    assert(params.shares.len >= 1);
+    assert(params.shares.len <= key_shares_max);
+    // The buffer's bound, which is all the encoder enforces: the shares
+    // together fit what `hello_bytes_max` set aside for them. §4.2.8's
+    // grammar — lengths fixed per group, groups advertised and distinct —
+    // is `ClientHandshake.init`'s to hold the production client to; a
+    // test that hands this a share for a group nobody holds is building
+    // a legal-to-parse oddity on purpose.
+    var shares_bytes: usize = 0;
+    for (params.shares) |share| {
+        assert(share.share.len >= 1);
+        shares_bytes += 4 + share.share.len;
+    }
+    assert(shares_bytes <= key_share_entries_bytes_max);
     if (params.cookie) |cookie| assert(cookie.len >= 1);
     if (params.cookie) |cookie| assert(cookie.len <= cookie_bytes_max);
     if (params.quic_transport_parameters) |body| assert(body.len <= quic.transport_parameters_bytes_max);
@@ -237,14 +308,7 @@ fn helloExtensions(builder: *wire.Builder, params: *const HelloParams) void {
         builder.patchU16(value);
         builder.patchU16(body);
     }
-    builder.putU16(51); // key_share
-    const shares = builder.markU16();
-    const share_list = builder.markU16();
-    builder.putU16(params.share_group);
-    builder.putU16(@intCast(params.share_public.len));
-    builder.putSlice(params.share_public);
-    builder.patchU16(share_list);
-    builder.patchU16(shares);
+    helloKeyShare(builder, params.shares);
     if (params.quic_transport_parameters) |body| {
         builder.putU16(quic.transport_parameters_extension);
         builder.putU16(@intCast(body.len));
@@ -269,6 +333,24 @@ fn helloExtensions(builder: *wire.Builder, params: *const HelloParams) void {
         }
         helloPreSharedKey(builder, &psk);
     }
+}
+
+/// §4.2.8's `key_share`: every share in the order given, each behind its
+/// group and length. Split from `helloExtensions`, which the second share
+/// would otherwise have taken past TIGER_STYLE's line limit.
+fn helloKeyShare(builder: *wire.Builder, shares: []const client_hello.KeyShareEntry) void {
+    assert(shares.len >= 1);
+    assert(shares.len <= key_shares_max);
+    builder.putU16(51); // key_share
+    const extension = builder.markU16();
+    const share_list = builder.markU16();
+    for (shares) |share| {
+        builder.putU16(share.group);
+        builder.putU16(@intCast(share.share.len));
+        builder.putSlice(share.share);
+    }
+    builder.patchU16(share_list);
+    builder.patchU16(extension);
 }
 
 /// §4.2's one ordering rule: pre_shared_key is the last extension in the
@@ -355,8 +437,7 @@ test "the production hello parses under our own strict parser" {
     const encoded = clientHello(&out, &.{
         .random = &random,
         .session_id = &@as([32]u8, @splat(0xee)),
-        .share_group = client_hello.group_x25519,
-        .share_public = &public,
+        .shares = &.{.{ .group = client_hello.group_x25519, .share = &public }},
         .signature_schemes = &signature_schemes_default,
         .groups = &.{client_hello.group_x25519},
         .server_name = "origin.internal",
@@ -390,8 +471,7 @@ test "a PSK hello carries a well-formed offer and a patchable binder" {
     const encoded = clientHello(&out, &.{
         .random = &random,
         .session_id = &.{},
-        .share_group = client_hello.group_x25519,
-        .share_public = &public,
+        .shares = &.{.{ .group = client_hello.group_x25519, .share = &public }},
         .signature_schemes = &signature_schemes_default,
         .groups = &.{client_hello.group_x25519},
         .psk = .{ .identity = "sealed-ticket", .obfuscated_age = 7, .binder_bytes = 32 },
@@ -419,17 +499,22 @@ test "a maximal ClientHello fits its own buffer" {
     // Every field at its documented maximum, and both peer-chosen ones
     // at once: a retried resumption is the flight that carries a cookie
     // and a PSK identity in the same hello. A QUIC one carries transport
-    // parameters besides, so they are at their cap too.
+    // parameters besides, so they are at their cap too. And two shares,
+    // the two widest: the hybrid's and P-384's. A retried hello carries
+    // one, but a cookie-only retry carries the first hello's again.
     var out: [hello_bytes_max]u8 = undefined;
     const identity: [psk_identity_bytes_max]u8 = @splat(0xa5);
     const cookie: [cookie_bytes_max]u8 = @splat(0xc0);
     const name: [255]u8 = @splat('n');
-    const public: [97]u8 = @splat(0x0b); // Uncompressed P-384, the widest share.
+    const hybrid: [1216]u8 = @splat(0x0c);
+    const p384: [97]u8 = @splat(0x0b);
     const encoded = clientHello(&out, &.{
         .random = &@as([32]u8, @splat(0x07)),
         .session_id = &@as([32]u8, @splat(0xee)),
-        .share_group = client_hello.group_secp384r1,
-        .share_public = &public,
+        .shares = &.{
+            .{ .group = client_hello.group_x25519_mlkem768, .share = &hybrid },
+            .{ .group = client_hello.group_secp384r1, .share = &p384 },
+        },
         .signature_schemes = &signature_schemes_default,
         .groups = &client_hello.groups_supported,
         .cookie = &cookie,
@@ -451,6 +536,44 @@ test "a maximal ClientHello fits its own buffer" {
     try std.testing.expect(headroom < 1024); // Not wildly oversized either.
 }
 
+test "two key shares go on the wire in the order given, and parse back" {
+    // §4.2.8's `client_shares` "in descending order of client
+    // preference": the embedder's `key_shares` order is that preference,
+    // so the encoder keeps it rather than imposing `groups`' order.
+    var out: [hello_bytes_max]u8 = undefined;
+    const hybrid: [1216]u8 = @splat(0x0c);
+    const x25519: [32]u8 = @splat(0x0b);
+    for ([_]bool{ false, true }) |hybrid_first| {
+        const pair = [_]client_hello.KeyShareEntry{
+            .{ .group = client_hello.group_x25519_mlkem768, .share = &hybrid },
+            .{ .group = client_hello.group_x25519, .share = &x25519 },
+        };
+        const swapped = [_]client_hello.KeyShareEntry{ pair[1], pair[0] };
+        const encoded = clientHello(&out, &.{
+            .random = &@as([32]u8, @splat(0x07)),
+            .session_id = &.{},
+            .shares = if (hybrid_first) &pair else &swapped,
+            .signature_schemes = &signature_schemes_default,
+            .groups = &client_hello.groups_supported,
+        });
+        const hello = try client_hello.parse(encoded);
+        try std.testing.expectEqual(@as(u8, 2), hello.key_share_count);
+        const first: u16 = if (hybrid_first) client_hello.group_x25519_mlkem768 else client_hello.group_x25519;
+        try std.testing.expectEqual(first, hello.key_shares[0].group);
+        try std.testing.expectEqualSlices(u8, &hybrid, hello.keyShareFor(client_hello.group_x25519_mlkem768).?);
+        try std.testing.expectEqualSlices(u8, &x25519, hello.keyShareFor(client_hello.group_x25519).?);
+        // The server's preference decides, not the client's order.
+        try std.testing.expectEqual(
+            client_hello.group_x25519,
+            hello.preferredKeyShare(&client_hello.server_groups_default).?.group,
+        );
+        try std.testing.expectEqual(
+            client_hello.group_x25519_mlkem768,
+            hello.preferredKeyShare(&client_hello.groups_supported).?.group,
+        );
+    }
+}
+
 test "RFC 9001 §8.2: a QUIC hello carries its transport parameters, a TCP one none" {
     var out: [hello_bytes_max]u8 = undefined;
     const random: [32]u8 = @splat(0x07);
@@ -459,8 +582,7 @@ test "RFC 9001 §8.2: a QUIC hello carries its transport parameters, a TCP one n
     var params: HelloParams = .{
         .random = &random,
         .session_id = &.{},
-        .share_group = client_hello.group_x25519,
-        .share_public = &public,
+        .shares = &.{.{ .group = client_hello.group_x25519, .share = &public }},
         .signature_schemes = &signature_schemes_default,
         .groups = &.{client_hello.group_x25519},
         .alpn_protocols = &.{"h3"},

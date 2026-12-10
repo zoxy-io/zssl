@@ -128,7 +128,7 @@ pub fn TestClient(comptime suite: CipherSuite) type {
     return struct {
         options: Options,
         x25519_private: [32]u8,
-        scalar_storage: [backend.group_private_bytes_max]u8,
+        scalar_storage: [backend.group_client_private_bytes_max]u8,
         state: ClientState,
         transcript: Transcript,
         schedule: ?Schedule,
@@ -182,7 +182,7 @@ pub fn TestClient(comptime suite: CipherSuite) type {
         /// the 32-byte constant callers pass. A test client may do that;
         /// the library may not.
         fn scalar(self: *const Self) []const u8 {
-            const wanted = self.options.group.privateBytes();
+            const wanted = self.options.group.clientPrivateBytes();
             assert(wanted <= self.scalar_storage.len);
             return self.scalar_storage[0..wanted];
         }
@@ -198,10 +198,15 @@ pub fn TestClient(comptime suite: CipherSuite) type {
         pub fn init(client: *Self, x25519_private: *const [32]u8, options: *const Options) void {
             assert(options.session_id.len <= 32);
             assert(!std.mem.allEqual(u8, x25519_private, 0));
+            // The classical groups only: `hello_storage` is sized for one
+            // short share, and the hybrid is the production client's to
+            // exercise — this one exists to misbehave around a handshake
+            // that is otherwise ordinary.
+            assert(options.group != .x25519_mlkem768);
             client.* = .{
                 .options = options.*,
                 .x25519_private = x25519_private.*,
-                .scalar_storage = x25519_private.* ++ x25519_private[0..16].*,
+                .scalar_storage = x25519_private.* ++ x25519_private.* ++ x25519_private.*,
                 .state = .awaiting_server_hello,
                 .transcript = .init(),
                 .schedule = null,
@@ -452,7 +457,7 @@ pub fn TestClient(comptime suite: CipherSuite) type {
                 // fixed nonzero test constant (asserted at init), so the
                 // only failure left is a libcrypto fault, which a test run
                 // should crash on rather than dress up as a peer error.
-                var public_buffer: [backend.group_public_bytes_max]u8 = undefined;
+                var public_buffer: [backend.group_client_share_bytes_max]u8 = undefined;
                 const group = self.options.group;
                 const public = backend.keySharePublic(
                     group,
@@ -565,8 +570,8 @@ pub fn TestClient(comptime suite: CipherSuite) type {
             if (CipherSuite.fromWire(suite_wire) != suite) return error.BadServerHello;
             if (try body.takeByte() != 0) return error.BadServerHello;
             const is_retry = std.mem.eql(u8, random, &server_messages.hello_retry_magic);
-            var server_share_buffer: [backend.group_public_bytes_max]u8 = undefined;
-            var server_share_bytes: ?u8 = null;
+            var server_share_buffer: [backend.group_server_share_bytes_max]u8 = undefined;
+            var server_share_bytes: ?u16 = null;
             const extensions_bytes = try body.takeU16();
             if (extensions_bytes != body.remaining()) return error.BadServerHello;
             var extensions_seen: u8 = 0;
@@ -578,7 +583,7 @@ pub fn TestClient(comptime suite: CipherSuite) type {
                     var share = wire.Cursor.init(data);
                     const group = self.options.group;
                     if (try share.takeU16() != @backingInt(group)) return error.BadServerHello;
-                    const expected = group.publicBytes();
+                    const expected = group.serverShareBytes();
                     if (try share.takeU16() != expected) return error.BadServerHello;
                     const bytes = try share.takeSlice(expected);
                     @memcpy(server_share_buffer[0..expected], bytes);

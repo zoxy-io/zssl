@@ -27,7 +27,17 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 const Schedule = key_schedule.KeySchedule(.aes_128_gcm_sha256);
 
 const client_x25519_private = @as([31]u8, @splat(0x21)) ++ [_]u8{0x40};
-const server_key_share_private = @as([47]u8, @splat(0x93)) ++ [_]u8{0x0e};
+/// The production client's default first hello shares the hybrid and
+/// x25519, in that order (`ClientHandshake.Config.key_shares`): entry 0
+/// is the hybrid's 96 bytes — the ML-KEM seed, then the X25519 scalar —
+/// and entry 1 takes `client_x25519_private` as its 32-byte prefix, so a
+/// server that answers on x25519 agrees with the scalar this file has
+/// always used.
+const client_key_share_private = [_][backend.group_client_private_bytes_max]u8{
+    @as([95]u8, @splat(0x4d)) ++ [_]u8{0x0b},
+    client_x25519_private ++ @as([64]u8, @splat(0)),
+};
+const server_key_share_private = @as([63]u8, @splat(0x93)) ++ [_]u8{0x0e};
 /// Two transport-parameter bodies that are not each other, so a test can
 /// tell which side's arrived where. The content is opaque to zssl; these
 /// happen to be RFC 9000 §18 encodings (initial_max_data, max_idle_timeout).
@@ -101,8 +111,7 @@ fn quicHello(out: []u8, options: HelloOptions) ![]const u8 {
     return client_messages.clientHello(out, &.{
         .random = &@as([32]u8, @splat(0x3c)),
         .session_id = options.session_id,
-        .share_group = options.share_group,
-        .share_public = options.share_public orelse &x25519_public,
+        .shares = &.{.{ .group = options.share_group, .share = options.share_public orelse &x25519_public }},
         .signature_schemes = &client_messages.signature_schemes_default,
         .groups = &.{ client_hello.group_x25519, client_hello.group_secp256r1 },
         .server_name = options.server_name,
@@ -547,7 +556,7 @@ const Pair = struct {
     const Options = struct {
         server: ServerHarness.Options = .{},
         alpn: []const []const u8 = &.{"h3"},
-        retry_private: ?[backend.group_private_bytes_max]u8 = null,
+        retry_private: ?[backend.group_client_private_bytes_max]u8 = null,
         resume_session: ?ClientHandshake.Resumption = null,
         client_credentials: ?*const Credentials = null,
     };
@@ -556,7 +565,7 @@ const Pair = struct {
         try pair.server_side.init(options.server);
         pair.client = ClientHandshake.init(&.{
             .client_random = @splat(0x1a),
-            .x25519_private = client_x25519_private,
+            .key_share_private = client_key_share_private,
             .retry_key_share_private = options.retry_private,
             .server_name = "quic.zssl.test",
             .alpn_protocols = options.alpn,
@@ -725,7 +734,7 @@ test "QUIC end to end: a HelloRetryRequest is answered at Initial and the retry 
     var pair: Pair = undefined;
     try pair.init(.{
         .server = .{ .groups = &.{client_hello.group_secp256r1} },
-        .retry_private = @as([31]u8, @splat(0x52)) ++ [_]u8{0x01} ++ @as([16]u8, @splat(0)),
+        .retry_private = @as([31]u8, @splat(0x52)) ++ [_]u8{0x01} ++ @as([64]u8, @splat(0)),
     });
     defer pair.deinit();
     try pair.run(100);

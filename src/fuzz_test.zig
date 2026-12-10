@@ -383,7 +383,7 @@ fn fuzzQuicClientMachine(input: []const u8) !void {
     var reassembly: [16384]u8 = undefined;
     var client = ClientHandshake.init(&.{
         .client_random = @splat(0x1a),
-        .x25519_private = @splat(0x31),
+        .key_share_private = @splat(@splat(0x31)),
         .server_name = "spike.zoxy.test",
         .alpn_protocols = &.{"h3"},
         .certificate_policy = .leaf_signature,
@@ -412,7 +412,7 @@ fn fuzzClientMachine(input: []const u8) !void {
     var reassembly: [16384]u8 = undefined;
     var client = ClientHandshake.init(&.{
         .client_random = @splat(0x1a),
-        .x25519_private = @splat(0x31),
+        .key_share_private = @splat(@splat(0x31)),
         .server_name = "spike.zoxy.test",
         .alpn_protocols = &.{"http/1.1"},
         .certificate_policy = .leaf_signature,

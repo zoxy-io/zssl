@@ -16,7 +16,7 @@ const test_client = @import("test_client.zig");
 const Client = test_client.TestClient(.aes_128_gcm_sha256);
 
 const client_x25519_private = @as([31]u8, @splat(0x11)) ++ [_]u8{0x42};
-const server_key_share_private = @as([47]u8, @splat(0x99)) ++ [_]u8{0x24};
+const server_key_share_private = @as([63]u8, @splat(0x99)) ++ [_]u8{0x24};
 const server_random: [32]u8 = @splat(0x5c);
 
 const Harness = struct {
@@ -426,8 +426,7 @@ test "RFC 9001 §8.2: quic_transport_parameters over TCP is unsupported_extensio
         const hello = client_messages.clientHello(wire_record[record.header_bytes..], &.{
             .random = &@as([32]u8, @splat(0x3c)),
             .session_id = &.{},
-            .share_group = client_hello.group_x25519,
-            .share_public = &public,
+            .shares = &.{.{ .group = client_hello.group_x25519, .share = &public }},
             .signature_schemes = &client_messages.signature_schemes_default,
             .groups = &.{client_hello.group_x25519},
             .quic_transport_parameters = parameters,

@@ -26,7 +26,17 @@ const Schedule = key_schedule.KeySchedule(.aes_128_gcm_sha256);
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 const client_x25519_private = @as([31]u8, @splat(0x11)) ++ [_]u8{0x42};
-const server_key_share_private = @as([47]u8, @splat(0x99)) ++ [_]u8{0x24};
+/// The production client's default first hello shares the hybrid and
+/// x25519, in that order (`ClientHandshake.Config.key_shares`): entry 0
+/// is the hybrid's 96 bytes — the ML-KEM seed, then the X25519 scalar —
+/// and entry 1 takes `client_x25519_private` as its 32-byte prefix, so a
+/// server that answers on x25519 agrees with the scalar this file has
+/// always used.
+const client_key_share_private = [_][backend.group_client_private_bytes_max]u8{
+    @as([95]u8, @splat(0x4d)) ++ [_]u8{0x0b},
+    client_x25519_private ++ @as([64]u8, @splat(0)),
+};
+const server_key_share_private = @as([63]u8, @splat(0x99)) ++ [_]u8{0x24};
 
 test "§4 vectors: the binder chain, truncation arithmetic, and the PSK ladder" {
     // §3 ends where §4 begins: the resumed trace's PSK is §3's
@@ -351,8 +361,7 @@ test "§4.4.1: the server verifies a binder on a retry ClientHello" {
     const ch1 = client_messages.clientHello(&ch1_storage, &.{
         .random = &random,
         .session_id = &.{},
-        .share_group = unusable_group,
-        .share_public = &@as([32]u8, @splat(0xab)),
+        .shares = &.{.{ .group = unusable_group, .share = &@as([32]u8, @splat(0xab)) }},
         .signature_schemes = &client_messages.signature_schemes_default,
         .groups = &.{client_hello.group_secp256r1},
         .psk = .{ .identity = "ticket", .obfuscated_age = 0, .binder_bytes = 32 },
@@ -362,7 +371,7 @@ test "§4.4.1: the server verifies a binder on a retry ClientHello" {
     const ch1_framed = frameHandshake(&ch1_record, ch1_storage[0..ch1.len]);
 
     // The share CH2 answers the demand with.
-    var share_storage: [backend.group_public_bytes_max]u8 = undefined;
+    var share_storage: [backend.group_client_share_bytes_max]u8 = undefined;
     const share = try backend.keySharePublic(
         .secp256r1,
         &@as([32]u8, @splat(0x71)),
@@ -398,8 +407,7 @@ test "§4.4.1: the server verifies a binder on a retry ClientHello" {
         const ch2 = client_messages.clientHello(&ch2_storage, &.{
             .random = &random,
             .session_id = &.{},
-            .share_group = client_hello.group_secp256r1,
-            .share_public = share,
+            .shares = &.{.{ .group = client_hello.group_secp256r1, .share = share }},
             .groups = &.{client_hello.group_secp256r1},
             .signature_schemes = &client_messages.signature_schemes_default,
             .psk = if (shape == .omitted)
@@ -1221,7 +1229,7 @@ test "§4.2.10 end to end: our client offers 0-RTT and our server takes it" {
     @memcpy(resumption.psk[0..EarlyDataFixture.psk.len], &EarlyDataFixture.psk);
     var client = ClientHandshake.init(&.{
         .client_random = @splat(0x2c),
-        .x25519_private = client_x25519_private,
+        .key_share_private = client_key_share_private,
         .session_id = &@as([32]u8, @splat(0x33)),
         .server_name = "spike.zoxy.test",
         .certificate_policy = .insecure_no_verification,
@@ -1313,7 +1321,7 @@ fn offeringClient(
     @memcpy(resumption.psk[0..psk.len], psk);
     return ClientHandshake.init(&.{
         .client_random = @splat(0x2c),
-        .x25519_private = client_x25519_private,
+        .key_share_private = client_key_share_private,
         .session_id = &@as([32]u8, @splat(0x33)),
         .certificate_policy = .insecure_no_verification,
         .resume_session = resumption,
@@ -1443,7 +1451,7 @@ test "§4.1.2: a HelloRetryRequest withdraws the 0-RTT offer, keys and all" {
     @memcpy(resumption.psk[0..psk.len], &psk);
     var client = ClientHandshake.init(&.{
         .client_random = @splat(0x2c),
-        .x25519_private = client_x25519_private,
+        .key_share_private = client_key_share_private,
         .session_id = &@as([32]u8, @splat(0x33)),
         .certificate_policy = .insecure_no_verification,
         .resume_session = resumption,
@@ -1591,7 +1599,7 @@ test "§4.2.10: an accepted offer whose keys were never built errors, not panics
     @memcpy(resumption.psk[0..EarlyDataFixture.psk.len], &EarlyDataFixture.psk);
     var client = ClientHandshake.init(&.{
         .client_random = @splat(0x2c),
-        .x25519_private = client_x25519_private,
+        .key_share_private = client_key_share_private,
         .session_id = &@as([32]u8, @splat(0x33)),
         .server_name = "spike.zoxy.test",
         .certificate_policy = .insecure_no_verification,

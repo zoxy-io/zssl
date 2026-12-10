@@ -1,6 +1,6 @@
 //! The real-OpenSSL interop gate.
 //!
-//! Five legs, all against the `openssl` binary — genuine libssl, a TLS
+//! Six legs, all against the `openssl` binary — genuine libssl, a TLS
 //! stack sharing no line of code with this one, written by different
 //! people over thirty years:
 //!
@@ -23,16 +23,24 @@
 //!      the handshake cannot complete without a §4.1.4 retry. The leg
 //!      asserts the retry happened rather than inferring it from the
 //!      group the handshake landed on.
-//!   4. Our `ClientHandshake` handshakes with `openssl s_server -rev`,
-//!      our certificate policy checking *their* CertificateVerify, and
-//!      our record layer opening the reversed echo they seal back.
-//!   5. The same leg again against an **RSA** server certificate,
-//!      generated here by openssl itself. ECDSA and RSA are different
-//!      code paths in `ClientHandshake.verifyCertificate`, and the RSA
-//!      one exists precisely for upstreams we do not control — so it is
-//!      proven against a real RSA signer rather than a vector. Both
-//!      client legs also run the `chain_verifier` seam and assert it
-//!      saw the chain.
+//!   4. `s_client -groups X25519MLKEM768` against our server with the
+//!      hybrid enabled: openssl's ML-KEM decapsulates the ciphertext our
+//!      server encapsulated (RFC 10024), in one round trip.
+//!   5. Our `ClientHandshake`, in its default configuration, handshakes
+//!      with `openssl s_server -rev`: the two land on X25519MLKEM768 —
+//!      asserted from both ends, our `negotiated()` and s_server's own
+//!      "Peer Temp Key" — our certificate policy checks *their*
+//!      CertificateVerify, and our record layer opens the reversed echo
+//!      they seal back.
+//!   6. The same client against an **RSA** server certificate, generated
+//!      here by openssl itself, and an `s_server -groups X25519` that
+//!      does not speak the hybrid: our second key share is answered at
+//!      once, with no HelloRetryRequest, which is why the default first
+//!      hello carries two. ECDSA and RSA are different code paths in
+//!      `ClientHandshake.verifyCertificate`, and the RSA one exists
+//!      precisely for upstreams we do not control — so it is proven
+//!      against a real RSA signer rather than a vector. Both client legs
+//!      also run the `chain_verifier` seam and assert it saw the chain.
 //!
 //! In both directions application bytes cross afterwards, because a
 //! handshake that completes but cannot carry traffic has proven the
@@ -77,6 +85,7 @@ const p384_key_path = "zig-out/interop/p384-key.pem";
 const s_client_log_path = "zig-out/interop/s_client.log";
 const s_client_p384_log_path = "zig-out/interop/s_client_p384.log";
 const s_client_retry_log_path = "zig-out/interop/s_client_retry.log";
+const s_client_hybrid_log_path = "zig-out/interop/s_client_hybrid.log";
 const s_server_log_path = "zig-out/interop/s_server.log";
 /// Generated at run time rather than embedded: an RSA fixture would be a
 /// second key pair to keep in `src/testdata/`, which is shared with
@@ -124,21 +133,27 @@ pub fn main(init: std.process.Init) !u8 {
     try writeFixtures(io);
 
     if (!runServerLegs(io, arena, openssl)) return 1;
+    if (!runServerGroupLegs(io, arena, openssl)) return 1;
 
-    watchdog_stage.store(4, .release);
+    watchdog_stage.store(5, .release);
     runClientLeg(io, arena, openssl, .{
         .cert_path = cert_path,
         .key_path = key_path,
         .log_path = s_server_log_path,
         .port = port_base + port_attempts,
         .expect_algo = .X9_62_id_ecPublicKey,
+        .expect_group = client_hello.group_x25519_mlkem768,
+        .expect_temp_key = "Peer Temp Key: X25519MLKEM768",
     }) catch |err| {
         std.debug.print("interop: FAIL — our client against s_server ({t})\n", .{err});
         return 1;
     };
-    std.debug.print("interop: ok — ClientHandshake completed against openssl s_server (ECDSA)\n", .{});
+    std.debug.print(
+        "interop: ok — ClientHandshake completed against openssl s_server (ECDSA, X25519MLKEM768)\n",
+        .{},
+    );
 
-    watchdog_stage.store(5, .release);
+    watchdog_stage.store(6, .release);
     generateRsaFixture(io, arena, openssl) catch |err| {
         std.debug.print("interop: FAIL — could not generate the RSA fixture ({t})\n", .{err});
         return 1;
@@ -149,18 +164,26 @@ pub fn main(init: std.process.Init) !u8 {
         .log_path = s_server_rsa_log_path,
         .port = port_base + port_attempts + 1,
         .expect_algo = .rsaEncryption,
+        // A server without the hybrid. Our client's second share is the
+        // one it takes — no retry, which `runClientLeg` asserts.
+        .server_groups = "X25519",
+        .expect_group = client_hello.group_x25519,
+        .expect_temp_key = "Peer Temp Key: X25519,",
     }) catch |err| {
         std.debug.print("interop: FAIL — our client against s_server, RSA ({t})\n", .{err});
         return 1;
     };
-    std.debug.print("interop: ok — ClientHandshake completed against openssl s_server (RSA)\n", .{});
+    std.debug.print(
+        "interop: ok — ClientHandshake completed against openssl s_server (RSA, x25519, no retry)\n",
+        .{},
+    );
 
-    watchdog_stage.store(6, .release);
-    std.debug.print("interop: PASS — all five legs\n", .{});
+    watchdog_stage.store(7, .release);
+    std.debug.print("interop: PASS — all six legs\n", .{});
     return 0;
 }
 
-/// Legs 1 to 3, every one of them `openssl s_client` against our server.
+/// Legs 1 and 2, `openssl s_client` against our server over each leaf.
 /// Split out of `main` because `main` should read as the list of phases
 /// and was at TIGER_STYLE's line limit with no room for the next one.
 ///
@@ -199,7 +222,14 @@ fn runServerLegs(io: Io, arena: std.mem.Allocator, openssl: []const u8) bool {
         return false;
     };
     std.debug.print("interop: ok — openssl s_client completed against ServerHandshake (P-384)\n", .{});
+    return true;
+}
 
+/// Legs 3 and 4, where what the leg is about is the group: a retry into
+/// one our server prefers, and the hybrid. Split from `runServerLegs` for
+/// the reason that one was split from `main`: one more leg would have
+/// taken it past TIGER_STYLE's line limit.
+fn runServerGroupLegs(io: Io, arena: std.mem.Allocator, openssl: []const u8) bool {
     // §4.1.4 against a foreign implementation. Our server refuses to
     // speak x25519 here, s_client is told to offer it first — and
     // openssl sends a key_share only for the first group it names — so
@@ -228,6 +258,30 @@ fn runServerLegs(io: Io, arena: std.mem.Allocator, openssl: []const u8) bool {
         "interop: ok — openssl s_client completed against ServerHandshake (HelloRetryRequest)\n",
         .{},
     );
+
+    // RFC 10024 from the server's side, against the first party that did
+    // not also write our encapsulation: s_client offers the hybrid alone,
+    // so it sends that one share, and decapsulates what we answer with.
+    // Our server takes the hybrid only when its list names it — the
+    // library default leaves it out (`client_hello.server_groups_default`).
+    watchdog_stage.store(4, .release);
+    runServerLeg(io, arena, openssl, .{
+        .cert_pem = cert_pem,
+        .key_pem = key_pem,
+        .cert_path = cert_path,
+        .log_path = s_client_hybrid_log_path,
+        .expect_scheme = .ecdsa_secp256r1_sha256,
+        .groups = &client_hello.groups_supported,
+        .offer_groups = "X25519MLKEM768",
+        .expect_group = .x25519_mlkem768,
+    }) catch |err| {
+        std.debug.print("interop: FAIL — s_client against our server, X25519MLKEM768 ({t})\n", .{err});
+        return false;
+    };
+    std.debug.print(
+        "interop: ok — openssl s_client completed against ServerHandshake (X25519MLKEM768)\n",
+        .{},
+    );
     return true;
 }
 
@@ -239,8 +293,9 @@ fn watchdogTask(io: Io) void {
         1 => "s_client against our server (P-256)",
         2 => "s_client against our server (P-384)",
         3 => "s_client against our server (HelloRetryRequest)",
-        4 => "our client against s_server (ECDSA)",
-        5 => "our client against s_server (RSA)",
+        4 => "s_client against our server (X25519MLKEM768)",
+        5 => "our client against s_server (ECDSA)",
+        6 => "our client against s_server (RSA)",
         else => "teardown",
     };
     std.debug.print("interop: FAIL — wedged in: {s}\n", .{name});
@@ -331,9 +386,11 @@ const ServerLeg = struct {
     /// than assumed: a leg that silently negotiated P-256 would pass
     /// while proving nothing about P-384.
     expect_scheme: backend.SignatureScheme,
-    /// Our server's group preference. Leaving x25519 out is what makes
-    /// it answer s_client's x25519 share with a HelloRetryRequest.
-    groups: []const u16 = &client_hello.groups_supported,
+    /// Our server's group preference, the library's default unless the
+    /// leg says otherwise. Leaving x25519 out is what makes it answer
+    /// s_client's x25519 share with a HelloRetryRequest; naming the
+    /// hybrid is what lets it take one.
+    groups: []const u16 = &client_hello.server_groups_default,
     /// What s_client is told to offer, most preferred first; it sends a
     /// key_share for the first alone, so this decides whether a retry
     /// happens. Null leaves openssl's default list.
@@ -425,12 +482,12 @@ fn runServerLeg(io: Io, arena: std.mem.Allocator, openssl: []const u8, leg: Serv
     defer credentials.deinit();
     var reassembly: [16384]u8 = undefined;
     var flight: [Credentials.chain_bytes_max + 1024]u8 = undefined;
-    var entropy: [80]u8 = undefined;
+    var entropy: [96]u8 = undefined;
     io.random(&entropy);
     var server = ServerHandshake.init(&.{
         .credentials = &credentials,
         .server_random = entropy[0..32].*,
-        .key_share_private = entropy[32..80].*,
+        .key_share_private = entropy[32..96].*,
         .groups = leg.groups,
         .reassembly = &reassembly,
         .flight = &flight,
@@ -553,9 +610,61 @@ const ClientLegOptions = struct {
     port: u16,
     /// The leaf key type this leg exists to exercise.
     expect_algo: std.meta.Tag(std.crypto.Certificate.Parsed.PubKeyAlgo),
+    /// `s_server -groups`, or null for openssl's own default — which in
+    /// 3.5 and later prefers X25519MLKEM768.
+    server_groups: ?[]const u8 = null,
+    /// The group our `negotiated()` must report. Asserted, not inferred
+    /// from success: our default hello shares two groups, so a handshake
+    /// completes whichever one the server takes.
+    expect_group: u16,
+    /// s_server's own account of the same thing, a line it logs: a
+    /// second witness that did not come from our machine.
+    expect_temp_key: []const u8,
 };
 
-/// Legs 3 and 4: `openssl s_server` accepts one connection from our
+/// The most arguments `clientLegArgv` writes: twelve fixed, plus one
+/// flag and its value.
+const client_argv_bytes_max: usize = 14;
+
+/// The `s_server` command line for one client leg. Built rather than
+/// written out at the call site for `serverLegArgv`'s reason: `-groups`
+/// is conditional, and a leg that wants openssl's default must not pin a
+/// list.
+fn clientLegArgv(
+    openssl: []const u8,
+    accept_arg: []const u8,
+    options: ClientLegOptions,
+    storage: *[client_argv_bytes_max][]const u8,
+) []const []const u8 {
+    var len: usize = 0;
+    for ([_][]const u8{
+        openssl,   "s_server",
+        "-accept", accept_arg,
+        "-cert",   options.cert_path,
+        "-key",    options.key_path,
+        "-tls1_3", "-naccept",
+        // `-rev` echoes each line back reversed over TLS, which is what
+        // lets our client prove it can *decrypt* records real openssl
+        // produced, not merely encrypt ones it accepts. No `-quiet`: the
+        // session banner it suppresses is the log evidence this leg
+        // asserts on.
+        "1",       "-rev",
+    }) |arg| {
+        assert(len < storage.len);
+        storage[len] = arg;
+        len += 1;
+    }
+    assert(len == client_argv_bytes_max - 2);
+    if (options.server_groups) |groups| {
+        storage[len] = "-groups";
+        storage[len + 1] = groups;
+        len += 2;
+    }
+    assert(len <= storage.len);
+    return storage[0..len];
+}
+
+/// Legs 5 and 6: `openssl s_server` accepts one connection from our
 /// client, presenting whichever key type `options` names.
 fn runClientLeg(
     io: Io,
@@ -572,20 +681,9 @@ fn runClientLeg(
     // rests on — our bytes came out the far side readable.
     const log = try Io.Dir.cwd().createFile(io, options.log_path, .{});
     defer log.close(io);
+    var argv_storage: [client_argv_bytes_max][]const u8 = undefined;
     var child = try std.process.spawn(io, .{
-        .argv = &.{
-            openssl,   "s_server",
-            "-accept", accept_arg,
-            "-cert",   options.cert_path,
-            "-key",    options.key_path,
-            "-tls1_3", "-naccept",
-            // `-rev` echoes each line back reversed over TLS, which is
-            // what lets our client prove it can *decrypt* records real
-            // openssl produced, not merely encrypt ones it accepts. No
-            // `-quiet`: the session banner it suppresses is the log
-            // evidence this leg asserts on.
-            "1",       "-rev",
-        },
+        .argv = clientLegArgv(openssl, accept_arg, options, &argv_storage),
         .stdin = .pipe,
         .stdout = .{ .file = log },
         .stderr = .{ .file = log },
@@ -608,12 +706,16 @@ fn runClientLeg(
     defer stream.close(io);
 
     var reassembly: [16384]u8 = undefined;
-    var entropy: [80]u8 = undefined;
-    io.random(&entropy);
+    var client_random: [32]u8 = undefined;
+    io.random(&client_random);
+    // One entry per default key share — the hybrid's 96 bytes, then
+    // x25519's 32-byte prefix — drawn by the embedder, as all of it is.
+    var key_share_private: [ClientHandshake.key_shares_max][backend.group_client_private_bytes_max]u8 = undefined;
+    io.random(std.mem.asBytes(&key_share_private));
     var witness: ChainWitness = .{};
     var client = ClientHandshake.init(&.{
-        .client_random = entropy[0..32].*,
-        .x25519_private = entropy[32..64].*,
+        .client_random = client_random,
+        .key_share_private = key_share_private,
         .server_name = "spike.zoxy.test",
         // s_server offers no ALPN, so this proves the offer is *sent*
         // and its absence from EncryptedExtensions is survivable — not
@@ -630,30 +732,8 @@ fn runClientLeg(
     var pump: Pump = undefined;
     pump.init(io, stream);
     try pump.handshakeClient(&client);
-    if (!client.peer.verified) return error.CertificateNotVerified;
-    // The seam ran, and ran on real bytes: a verifier that is never
-    // called would leave an embedder believing it had validated a chain
-    // it never saw.
-    if (witness.malformed) return error.ChainMalformed;
-    if (witness.entries == 0) return error.ChainVerifierNotCalled;
-    if (witness.leaf_bytes < 64) return error.ChainLeafImplausible;
-    if (witness.leaf_algo != options.expect_algo) return error.UnexpectedLeafKeyType;
-    // s_server names no protocol, so neither may we.
-    if (client.alpnSelected() != null) return error.UnexpectedAlpnSelection;
-
-    var out: [record.wire_record_bytes_max]u8 = undefined;
-    const greeting = "hello from zssl client\n";
-    try pump.write(try client.sendApplicationData(greeting, &out));
-    // The far side reverses the line and sends it back; reading it is
-    // this leg's proof that our record layer opens what openssl sealed.
-    const echoed = try pump.readApplication(&client);
-    var expected: [greeting.len]u8 = undefined;
-    reverseLine(greeting, &expected);
-    if (!std.mem.eql(u8, echoed, expected[0..echoed.len])) {
-        std.debug.print("interop: expected reversed echo, got '{s}'\n", .{echoed});
-        return error.EchoMismatch;
-    }
-    try pump.write(try client.sendClose(&out));
+    try checkClientHandshake(&client, &witness, options);
+    try exchangeReversedEcho(&pump, &client);
 
     child.stdin.?.close(io);
     child.stdin = null;
@@ -669,16 +749,67 @@ fn runClientLeg(
             return error.SserverSignalled;
         },
     }
-    // openssl's own account of the session: it negotiated 1.3 and
-    // counted an accept that *finished*, which a handshake that merely
-    // started would not produce.
-    if (!try fileContains(io, arena, options.log_path, "Protocol version: TLSv1.3")) {
-        try printFile(io, arena, options.log_path);
-        return error.NoTls13Negotiated;
+    try checkServerLog(io, arena, options);
+}
+
+/// One line out, the same line reversed back — s_server's `-rev` — and a
+/// close. Reading the echo is a client leg's proof that our record layer
+/// opens what openssl sealed, not merely seals what openssl accepts.
+fn exchangeReversedEcho(pump: *Pump, client: *ClientHandshake) !void {
+    assert(client.state == .connected);
+    var out: [record.wire_record_bytes_max]u8 = undefined;
+    const greeting = "hello from zssl client\n";
+    try pump.write(try client.sendApplicationData(greeting, &out));
+    const echoed = try pump.readApplication(client);
+    var expected: [greeting.len]u8 = undefined;
+    reverseLine(greeting, &expected);
+    if (!std.mem.eql(u8, echoed, expected[0..echoed.len])) {
+        std.debug.print("interop: expected reversed echo, got '{s}'\n", .{echoed});
+        return error.EchoMismatch;
     }
-    if (!try fileContains(io, arena, options.log_path, "1 server accepts that finished")) {
-        try printFile(io, arena, options.log_path);
-        return error.AcceptDidNotFinish;
+    try pump.write(try client.sendClose(&out));
+}
+
+/// What our side must have seen once the handshake completes. Split from
+/// `runClientLeg`, which the group assertions took past TIGER_STYLE's
+/// line limit.
+fn checkClientHandshake(
+    client: *const ClientHandshake,
+    witness: *const ChainWitness,
+    options: ClientLegOptions,
+) !void {
+    if (!client.peer.verified) return error.CertificateNotVerified;
+    // The seam ran, and ran on real bytes: a verifier that is never
+    // called would leave an embedder believing it had validated a chain
+    // it never saw.
+    if (witness.malformed) return error.ChainMalformed;
+    if (witness.entries == 0) return error.ChainVerifierNotCalled;
+    if (witness.leaf_bytes < 64) return error.ChainLeafImplausible;
+    if (witness.leaf_algo != options.expect_algo) return error.UnexpectedLeafKeyType;
+    // s_server names no protocol, so neither may we.
+    if (client.alpnSelected() != null) return error.UnexpectedAlpnSelection;
+    // The group, from our side. No retry in either leg: the hybrid is
+    // s_server's first preference and our first share, and a server
+    // without it finds our second — which is the point of sending two.
+    if (client.negotiated().?.group != options.expect_group) return error.WrongGroup;
+    if (client.retried) return error.UnexpectedRetry;
+}
+
+/// openssl's own account of the session, from the log s_server wrote: it
+/// negotiated 1.3, counted an accept that *finished* — which a handshake
+/// that merely started would not produce — and keyed it under the group
+/// the leg expects, a witness that did not take our word for it.
+fn checkServerLog(io: Io, arena: std.mem.Allocator, options: ClientLegOptions) !void {
+    const needles = [_]struct { text: []const u8, failure: anyerror }{
+        .{ .text = "Protocol version: TLSv1.3", .failure = error.NoTls13Negotiated },
+        .{ .text = "1 server accepts that finished", .failure = error.AcceptDidNotFinish },
+        .{ .text = options.expect_temp_key, .failure = error.WrongGroupPerOpenssl },
+    };
+    for (needles) |needle| {
+        if (!try fileContains(io, arena, options.log_path, needle.text)) {
+            try printFile(io, arena, options.log_path);
+            return needle.failure;
+        }
     }
 }
 

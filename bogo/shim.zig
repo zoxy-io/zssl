@@ -40,9 +40,8 @@ const record = zssl.record;
 /// counts it, rather than failing the suite over it.
 const exit_unimplemented: u8 = 89;
 
-/// The one version and the one group zssl has (DESIGN.md §1).
+/// The one version zssl speaks (DESIGN.md §1).
 const version_tls13: u16 = 0x0304;
-const group_x25519: u16 = 29;
 
 /// A session that needs more records than this is wedged, not slow.
 ///
@@ -777,8 +776,11 @@ fn runServer(
     // `Config.groups` is exactly. Until this was wired the flag was
     // recorded and thrown away: the server accepted every group it holds
     // whatever the case named, so a case narrowing it to P-256 was run
-    // against a server that would still have taken x25519.
-    const groups = configuredGroups(connection) orelse return unimplemented("-curves");
+    // against a server that would still have taken x25519. With no
+    // `-curves` the library's server default stands, which leaves the
+    // hybrid out — what an embedder that never named it gets.
+    const groups = configuredGroups(connection, &zssl.client_hello.server_groups_default) orelse
+        return unimplemented("-curves");
     // Both of these are about the *client's* CertificateVerify, which
     // this server now asks for — so they are honoured rather than
     // declined. They were declined on the grounds that we never send a
@@ -807,7 +809,7 @@ fn runServer(
     };
     defer credentials.deinit();
 
-    var entropy: [80]u8 = undefined;
+    var entropy: [96]u8 = undefined;
     io.random(&entropy);
     // §8.2's register, one connection's worth. Sized to the smallest
     // legal table: this shim serves one client at a time, so a wider one
@@ -819,7 +821,7 @@ fn runServer(
     var server = ServerHandshake.init(&.{
         .credentials = &credentials,
         .server_random = entropy[0..32].*,
-        .key_share_private = entropy[32..80].*,
+        .key_share_private = entropy[32..96].*,
         .alpn_protocols = if (connection.select_alpn) |*protocol| protocol[0..1] else &.{},
         .groups = groups,
         .signing_schemes = signing_schemes,
@@ -918,14 +920,18 @@ fn runClient(
     pump: *Pump,
 ) !void {
     // `-curves` on a client run is what to advertise, and
-    // `Config.groups` takes it. The one set we cannot honour is one
-    // without x25519: this client always shares x25519, and §4.2.8 wants
-    // every key_share entry to appear in supported_groups, so advertising
-    // a list that excludes it would put an illegal hello on the wire.
-    const groups = configuredGroups(connection) orelse return unimplemented("-curves");
-    for (groups) |group| {
-        if (group == group_x25519) break;
-    } else return unimplemented("-curves:no-x25519");
+    // `Config.groups` takes it; which of them get a share is
+    // `configuredKeyShares`. This used to decline every list without
+    // x25519, because the client always shared x25519 and §4.2.8 wants
+    // each share advertised. The shares are the embedder's to name now,
+    // so the decline had nothing left to stand on.
+    const groups = configuredGroups(connection, &ClientHandshake.groups_default) orelse
+        return unimplemented("-curves");
+    // Over the library's default groups the rule gives the library's
+    // default shares, so a case naming no `-curves` runs the client an
+    // embedder gets out of the box.
+    var key_share_storage: [ClientHandshake.key_shares_max]u16 = undefined;
+    const key_shares = configuredKeyShares(groups, &key_share_storage);
     // `-signing-prefs` narrows which scheme the *client* certificate
     // signs with. `ClientHandshake` picks from the intersection of its
     // key and the server's request and takes no preference of its own,
@@ -946,8 +952,7 @@ fn runClient(
     var protocols: [alpn_protocols_max][]const u8 = undefined;
     const offered = try splitAlpn(connection.advertise_alpn, &protocols);
 
-    var entropy: [144]u8 = undefined;
-    io.random(&entropy);
+    const secrets = ClientSecrets.draw(io);
     var resumption: ?ClientHandshake.Resumption = null;
     if (connection.index >= 1 and store.psk_bytes >= 1) {
         resumption = .{
@@ -961,14 +966,15 @@ fn runClient(
     }
 
     var client = ClientHandshake.init(&.{
-        .client_random = entropy[0..32].*,
-        .x25519_private = entropy[32..64].*,
-        // The second scalar, which is what lets this client answer a
+        .client_random = secrets.client_random,
+        .key_share_private = secrets.key_share_private,
+        .key_shares = key_shares,
+        // The second secret, which is what lets this client answer a
         // HelloRetryRequest at all (DESIGN.md §1). BoGo drives two dozen
         // retry cases at the client half, and every one of them was
         // declined while there was nothing to answer with.
-        .retry_key_share_private = entropy[96..144].*,
-        .session_id = entropy[64..96],
+        .retry_key_share_private = secrets.retry_key_share_private,
+        .session_id = &secrets.session_id,
         .server_name = connection.host_name,
         .groups = groups,
         .verify_schemes = verify_schemes,
@@ -1014,19 +1020,69 @@ fn runClient(
     }
 }
 
-/// The group list `-curves` asked for, or the library's default when the
-/// case named none. Null means "we cannot be configured that way": a
-/// group neither machine can complete, or more entries than
-/// `groups_supported` holds — both of which `init` asserts against, and
-/// an assert is not how a shim declines a case.
-fn configuredGroups(connection: *const Connection) ?[]const u16 {
-    if (connection.curve_count == 0) return &zssl.client_hello.groups_supported;
+/// Everything a client run draws, each at the size its field has: the
+/// key-share material is no longer one 32-byte scalar a byte range of a
+/// shared buffer could stand in for.
+const ClientSecrets = struct {
+    client_random: [32]u8,
+    session_id: [32]u8,
+    key_share_private: [ClientHandshake.key_shares_max][zssl.backend.group_client_private_bytes_max]u8,
+    retry_key_share_private: [zssl.backend.group_client_private_bytes_max]u8,
+
+    fn draw(io: Io) ClientSecrets {
+        // Byte arrays only, so no padding: one draw fills every field.
+        comptime assert(@sizeOf(ClientSecrets) == 32 + 32 +
+            (@as(usize, ClientHandshake.key_shares_max) + 1) * zssl.backend.group_client_private_bytes_max);
+        var secrets: ClientSecrets = undefined;
+        io.random(std.mem.asBytes(&secrets));
+        return secrets;
+    }
+};
+
+/// The group list `-curves` asked for, or `default` — the library's own,
+/// per role — when the case named none. Null means "we cannot be
+/// configured that way": a group neither machine can complete, or more
+/// entries than `groups_supported` holds — both of which `init` asserts
+/// against, and an assert is not how a shim declines a case.
+fn configuredGroups(connection: *const Connection, default: []const u16) ?[]const u16 {
+    assert(default.len >= 1);
+    if (connection.curve_count == 0) return default;
     if (connection.curve_count > zssl.client_hello.groups_supported.len) return null;
     const named = connection.curves[0..connection.curve_count];
     for (named) |group| {
-        if (zssl.client_hello.groupShareBytes(group) == null) return null;
+        if (zssl.client_hello.clientShareBytes(group) == null) return null;
     }
     return named;
+}
+
+/// BoringSSL's client key-share rule, which BoGo's MLKEM cases check
+/// share by share through the runner's `ExpectedKeyShares`: a share for
+/// the first post-quantum group `groups` names and one for the first
+/// classical group, in the order they appear. Two kinds, so two shares at
+/// most — `ClientHandshake.key_shares_max` — and one when the list holds
+/// a single kind.
+fn configuredKeyShares(
+    groups: []const u16,
+    out: *[ClientHandshake.key_shares_max]u16,
+) []const u16 {
+    assert(groups.len >= 1);
+    var count: u8 = 0;
+    var post_quantum_taken = false;
+    var classical_taken = false;
+    for (groups) |group| {
+        if (group == zssl.client_hello.group_x25519_mlkem768) {
+            if (post_quantum_taken) continue;
+            post_quantum_taken = true;
+        } else {
+            if (classical_taken) continue;
+            classical_taken = true;
+        }
+        out[count] = group;
+        count += 1;
+    }
+    assert(count >= 1);
+    assert(count <= out.len);
+    return out[0..count];
 }
 
 /// The most schemes `-verify-prefs` can name before we stop honouring

@@ -9,7 +9,7 @@ because every other oracle in the tree tests what we accept.
 It now runs: `zig build bogo`.
 
 ```
-bogo: 462 passed, 0 failed, 6458 declined by the shim (89), floor 462
+bogo: 491 passed, 0 failed, 6397 declined by the shim (89), floor 491
 bogo: PASS
 ```
 
@@ -41,8 +41,10 @@ it means re-deriving the floor in the same commit.
 
 ## The three numbers
 
-**462 passed.** Cases the runner ran end to end and we satisfied —
-including the alert we sent, which BoGo checks by name. It was 454
+**491 passed.** Cases the runner ran end to end and we satisfied —
+including the alert we sent, which BoGo checks by name. It was 462
+until X25519MLKEM768 landed and the client's key shares became the
+embedder's to name (finding 27), 454
 until the server learned RFC 9001's extension well enough to refuse it
 over TCP (finding 26), 424
 until a review found the server role still declining two flags it could
@@ -84,9 +86,9 @@ extension block, and 143 until §4.6.3's update requests were coalesced, and
 either gets fixed or gets an entry in `DisabledTests` with a one-line
 reason. There are no silent skips.
 
-**6458 declined** — 82% of the corpus. The breakdown below was taken at
-6490, before finding 26 un-declined 32 cases; it is kept as measured
-rather than re-derived from a guess. The shim exited 89, PORTING.md's
+**6397 declined** — 81% of the corpus. The breakdown below was taken at
+6490, before finding 26 un-declined 32 cases and finding 27 another 61;
+it is kept as measured rather than re-derived from a guess. The shim exited 89, PORTING.md's
 "unimplemented", and the runner counted the case without running it.
 That number is large enough to be the first thing anyone asks about, so
 here is what it is made of — counted two ways, because one of them
@@ -1258,6 +1260,40 @@ laxity, and laxity is what BoGo exists to find.
     refuses it, and the four that do not pass because it does not. The
     24 pre-1.3 twins run far enough to end at `protocol_version` and are
     in the ledger with the standard reason.
+
+27. **X25519MLKEM768, and a decline the hybrid took with it.** Twenty-nine
+    more cases, 462 to 491. Two things moved at once. The obvious one:
+    the shim now knows 0x11EC, so `-curves 4588` stops being an unknown
+    group, and the hybrid's own cases run on both roles — the curve test
+    itself, a share truncated, padded, or carrying a low-order X25519
+    half, `SetX25519HighBit`, and on the server
+    `MLKEMEncapKeyNotReduced`, which is FIPS 203 §7.2's modulus check
+    reaching us through libcrypto's import and coming back as
+    illegal_parameter, exactly as RFC 10024 §4.2 asks. The client's
+    key-share cases (`NotJustMLKEMKeyShare`, `MLKEMKeyShareIncludedSecond`
+    and `-Third`, `JustConfiguringMLKEMWorks`) check *which* shares a
+    hello carries against BoringSSL's rule — the first post-quantum group
+    and the first classical one, in `-curves` order — and the shim
+    derives `Config.key_shares` by that rule. `PostQuantumEnabledByDefaultInClients`
+    left the ledger, whose reason ("zssl offers x25519 alone") stopped
+    being true.
+
+    The less obvious one is the decline that went with it. The client
+    role used to refuse any `-curves` list without x25519, because the
+    client always shared x25519 and §4.2.8 forbids a share for a group
+    `supported_groups` omits. That was right while the share was fixed;
+    with `key_shares` the embedder's, the reason was gone, and keeping
+    the decline would have been finding 24 again. Lifting it ran the
+    P-256 and P-384 client cases for the first time — they pass — and
+    their 33 pre-1.3 twins, which end at `protocol_version` and are in
+    the ledger with the standard reason.
+
+    Still declined, on purpose: the server's default list leaves the
+    hybrid out (`client_hello.server_groups_default`), so
+    `PostQuantumEnabledByDefaultForAServer` would fail if it ran; it
+    exits 89 on `-server-preference` before that, and when the default
+    moves it should be un-declined in the same commit. MLKEM1024 is not
+    a group we hold, so every case naming it stays declined.
 
 ## Running it
 

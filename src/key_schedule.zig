@@ -79,10 +79,12 @@ pub fn KeySchedule(comptime suite: CipherSuite) type {
             return schedule;
         }
 
-        /// early → handshake: mix in the (EC)DHE shared secret (§7.1).
+        /// early → handshake: mix in the (EC)DHE shared secret (§7.1) —
+        /// 32 or 48 bytes from a curve, or the hybrid's 64, which RFC
+        /// 10024 §4.3 feeds in whole exactly where an ECDHE secret goes.
         pub fn advanceToHandshake(self: *Self, ecdhe_shared: []const u8) void {
             assert(self.stage == .early);
-            assert(ecdhe_shared.len == 32 or ecdhe_shared.len == 48);
+            assert(ecdhe_shared.len == 32 or ecdhe_shared.len == 48 or ecdhe_shared.len == 64);
             const derived = self.deriveSecret("derived", &emptyTranscriptHash());
             self.secret = Kdf.extract(&derived, ecdhe_shared);
             self.stage = .handshake;

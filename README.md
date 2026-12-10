@@ -8,8 +8,8 @@ A sans-I/O TLS 1.3 library in Zig, over libcrypto primitives.
 
 zssl implements the protocol — records, the key schedule, both handshake
 state machines, resumption, KeyUpdate — in auditable Zig, and calls
-libcrypto only for the constant-time primitives (AEAD, X25519, ECDSA and
-RSA-PSS signing, and ECDSA verification); checking a peer's *RSA-PSS*
+libcrypto only for the constant-time primitives (AEAD, X25519, ML-KEM,
+ECDSA and RSA-PSS signing, and ECDSA verification); checking a peer's *RSA-PSS*
 signature is still `std.crypto`'s. It owns no
 sockets, no threads, and no memory: you feed it whole TLS records and
 transmit whatever it hands back — or, for QUIC, handshake bytes by
@@ -101,21 +101,22 @@ var credentials = try zssl.Credentials.load(cert_pem, key_pem, &chain_storage, f
 defer credentials.deinit();
 ```
 
-Each connection gets a handshake, two caller-owned buffers, and 64 bytes
+Each connection gets a handshake, two caller-owned buffers, and 96 bytes
 of entropy you supply:
 
 ```zig
 var reassembly: [16 * 1024]u8 = undefined;
 var flight: [zssl.Credentials.chain_bytes_max + 1024]u8 = undefined;
 
-var entropy: [80]u8 = undefined;
+var entropy: [96]u8 = undefined;
 io.random(&entropy); // your `std.Io` — zssl never calls an RNG itself
 
 var server = zssl.ServerHandshake.init(&.{
     .credentials = &credentials,
     .server_random = entropy[0..32].*,
-    // 48 bytes: enough scalar for the largest group zssl offers.
-    .key_share_private = entropy[32..80].*,
+    // 64 bytes: enough for the widest group zssl answers — X25519MLKEM768
+    // takes ML-KEM's encapsulation randomness and an X25519 scalar.
+    .key_share_private = entropy[32..96].*,
     .alpn_protocols = &.{"http/1.1"},
     .reassembly = &reassembly,
     .flight = &flight,
@@ -172,10 +173,17 @@ The client half has the same shape; `start` produces the ClientHello, and
 the `connected` event carries the flight to send:
 
 ```zig
+// The default shares are X25519MLKEM768 and x25519, so a server that
+// does not speak the hybrid answers without a HelloRetryRequest. Each
+// entry is the widest group's size (96 bytes: the hybrid's ML-KEM seed
+// and X25519 scalar), and a group takes the prefix it needs.
+var key_share_private: [zssl.ClientHandshake.key_shares_max][zssl.backend.group_client_private_bytes_max]u8 = undefined;
+io.random(std.mem.asBytes(&key_share_private));
+
 var reassembly: [16 * 1024]u8 = undefined;
 var client = zssl.ClientHandshake.init(&.{
     .client_random = entropy[0..32].*,
-    .x25519_private = entropy[32..64].*,
+    .key_share_private = key_share_private,
     .server_name = "origin.internal",
     .alpn_protocols = &.{ "h2", "http/1.1" },
     .certificate_policy = .leaf_signature,
@@ -267,7 +275,7 @@ var flight: [zssl.ServerHandshake.quic_flight_bytes_min]u8 = undefined;
 var server = zssl.ServerHandshake.init(&.{
     .credentials = &credentials,
     .server_random = entropy[0..32].*,
-    .key_share_private = entropy[32..80].*,
+    .key_share_private = entropy[32..96].*,
     .alpn_protocols = &.{"h3"}, // §8.1: mandatory over QUIC
     .reassembly = &reassembly,
     .flight = &flight,
@@ -319,7 +327,9 @@ backend does: it keeps one key per suite for the process and rekeys it.
 ## Scope
 
 TLS 1.3 (RFC 8446) and nothing older, both handshake halves, the three
-standard suites, x25519/secp256r1/secp384r1, ECDSA P-256/P-384 and
+standard suites, X25519MLKEM768/x25519/secp256r1/secp384r1 (the hybrid
+offered by the client by default, taken by a server that names it),
+ECDSA P-256/P-384 and
 RSA-PSS, SNI, ALPN, HelloRetryRequest in both directions, PSK
 resumption, 0-RTT, mutual authentication in both directions, RFC 5705
 exporters, KeyUpdate, and kTLS key export.
@@ -344,11 +354,11 @@ its own CI workflow, so they run in parallel and fail separately.
 
 | Oracle | Status | Details |
 | --- | --- | --- |
-| [**BoGo**](docs/BOGO.md) | [![bogo](https://github.com/zoxy-io/zssl/actions/workflows/bogo.yml/badge.svg)](https://github.com/zoxy-io/zssl/actions/workflows/bogo.yml)<br>[![bogo passing](https://img.shields.io/badge/bogo-462%20passing-brightgreen)](docs/BOGO.md)<br>[![bogo declined](https://img.shields.io/badge/bogo-6458%20declined-lightgrey)](docs/BOGO.md#the-three-numbers) | Hostile-peer corpus; checks *which* alert we send |
+| [**BoGo**](docs/BOGO.md) | [![bogo](https://github.com/zoxy-io/zssl/actions/workflows/bogo.yml/badge.svg)](https://github.com/zoxy-io/zssl/actions/workflows/bogo.yml)<br>[![bogo passing](https://img.shields.io/badge/bogo-491%20passing-brightgreen)](docs/BOGO.md)<br>[![bogo declined](https://img.shields.io/badge/bogo-6397%20declined-lightgrey)](docs/BOGO.md#the-three-numbers) | Hostile-peer corpus; checks *which* alert we send |
 | [**tlsfuzzer**](docs/TLSFUZZER.md) | [![tlsfuzzer](https://github.com/zoxy-io/zssl/actions/workflows/tlsfuzzer.yml/badge.svg)](https://github.com/zoxy-io/zssl/actions/workflows/tlsfuzzer.yml)<br>[![tlsfuzzer](https://img.shields.io/badge/tlsfuzzer-22%2F62%20scripts-yellow)](docs/TLSFUZZER.md) | A third implementation, driving our *server* |
 | [**TLS-Anvil**](docs/TLSANVIL.md) | [![tlsanvil](https://github.com/zoxy-io/zssl/actions/workflows/tlsanvil.yml/badge.svg)](https://github.com/zoxy-io/zssl/actions/workflows/tlsanvil.yml)<br>[![tlsanvil passing](https://img.shields.io/badge/tls--anvil-115%20passing-brightgreen)](docs/TLSANVIL.md)<br>[![tlsanvil declined](https://img.shields.io/badge/tls--anvil-321%20declined-lightgrey)](docs/TLSANVIL.md#it-scopes-itself) | A corpus derived from the RFCs, not an implementation |
 | [**RFC 8448**](src/rfc8448_test.zig) | [![rfc8448](https://github.com/zoxy-io/zssl/actions/workflows/rfc8448.yml/badge.svg)](https://github.com/zoxy-io/zssl/actions/workflows/rfc8448.yml) | The RFC's traced bytes, reproduced exactly |
-| [**OpenSSL**](interop/main.zig) | [![interop](https://github.com/zoxy-io/zssl/actions/workflows/interop.yml/badge.svg)](https://github.com/zoxy-io/zssl/actions/workflows/interop.yml) | Five legs against a real `openssl` binary |
+| [**OpenSSL**](interop/main.zig) | [![interop](https://github.com/zoxy-io/zssl/actions/workflows/interop.yml/badge.svg)](https://github.com/zoxy-io/zssl/actions/workflows/interop.yml) | Six legs against a real `openssl` binary |
 | [**`std.crypto.tls`**](src/std_interop_test.zig) | [![std.crypto.tls](https://github.com/zoxy-io/zssl/actions/workflows/std-interop.yml/badge.svg)](https://github.com/zoxy-io/zssl/actions/workflows/std-interop.yml) | A second stack, in memory, both directions |
 | [**Fuzzing**](src/fuzz_test.zig) | [![fuzz](https://github.com/zoxy-io/zssl/actions/workflows/fuzz.yml/badge.svg)](https://github.com/zoxy-io/zssl/actions/workflows/fuzz.yml)<br>[![fuzz-search](https://github.com/zoxy-io/zssl/actions/workflows/fuzz-search.yml/badge.svg)](https://github.com/zoxy-io/zssl/actions/workflows/fuzz-search.yml) | Twelve targets: a value or an error, never a panic. Seeds per PR, coverage-guided search nightly |
 
@@ -357,7 +367,7 @@ ClientHellos, tampered Finished messages, corrupted binders, inverted
 flights, sequence exhaustion.
 
 The gaps, stated plainly. All three adversarial gates decline far more
-than they run: BoGo never ran 6458 of its cases, tlsfuzzer runs 22
+than they run: BoGo never ran 6397 of its cases, tlsfuzzer runs 22
 scripts of 62, and 321 of TLS-Anvil's 437 tests opt out against a
 TLS 1.3-only server. That is why each carries a second, counted badge
 rather than a bare pass mark, and why each holds its passing count

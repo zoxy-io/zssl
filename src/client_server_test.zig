@@ -27,14 +27,25 @@ const server_messages = @import("server_messages.zig");
 const transcript = @import("transcript.zig");
 const wire = @import("wire.zig");
 const handshake = @import("handshake.zig");
+const quic = @import("quic.zig");
 
 const client_x25519_private = @as([31]u8, @splat(0x31)) ++ [_]u8{0x07};
+/// The production client's default first hello shares the hybrid and
+/// x25519, in that order (`ClientHandshake.Config.key_shares`): entry 0
+/// is the hybrid's 96 bytes — the ML-KEM seed, then the X25519 scalar —
+/// and entry 1 takes `client_x25519_private` as its 32-byte prefix, so a
+/// server that answers on x25519 agrees with the scalar this file has
+/// always used.
+const client_key_share_private = [_][backend.group_client_private_bytes_max]u8{
+    @as([95]u8, @splat(0x4d)) ++ [_]u8{0x0b},
+    client_x25519_private ++ @as([64]u8, @splat(0)),
+};
 
 /// A self-signed leaf carrying a 512-bit RSA key — smaller than any
 /// modulus `verifyRsaPss` accepts, and the smallest openssl will mint.
 /// Throwaway material, never a credential.
 const rsa512_leaf_der = @embedFile("testdata/rsa512-leaf.der");
-const server_key_share_private = @as([47]u8, @splat(0x93)) ++ [_]u8{0x0e};
+const server_key_share_private = @as([63]u8, @splat(0x93)) ++ [_]u8{0x0e};
 
 const Buffers = struct {
     client_out: [2 * record.wire_record_bytes_max]u8 = undefined,
@@ -87,11 +98,16 @@ const Harness = struct {
         leaf: enum { ecdsa_p256, ecdsa_p384, rsa_2048, rsa_3065 } = .ecdsa_p256,
         /// The client's second key-exchange scalar, and the switch that
         /// lets it answer a HelloRetryRequest at all.
-        retry_private: ?[backend.group_private_bytes_max]u8 = null,
-        /// The server's group preference. Leaving x25519 out is what
-        /// makes it retry a client that shares only x25519, which is
-        /// every client this library builds.
-        server_groups: []const u16 = &client_hello_mod.groups_supported,
+        retry_private: ?[backend.group_client_private_bytes_max]u8 = null,
+        /// The server's group preference, the library's default unless a
+        /// test says otherwise — which leaves X25519MLKEM768 out, so the
+        /// tests written before it keep meaning what they meant. Leaving
+        /// x25519 out as well is what makes the server retry a client
+        /// sharing the default two.
+        server_groups: []const u16 = &client_hello_mod.server_groups_default,
+        /// What the client's first hello shares, the library's own
+        /// default unless a test narrows it.
+        client_key_shares: []const u16 = &ClientHandshake.key_shares_default,
         /// What the client advertises in `signature_algorithms`, and so
         /// what §4.4.3 lets the server sign with. Narrowing it is how a
         /// test reaches the "not offered" abort with a scheme this
@@ -159,7 +175,8 @@ const Harness = struct {
         });
         harness.client = ClientHandshake.init(&.{
             .client_random = @splat(0x1a),
-            .x25519_private = client_x25519_private,
+            .key_share_private = client_key_share_private,
+            .key_shares = options.client_key_shares,
             .session_id = &@as([32]u8, @splat(0x44)),
             .server_name = "spike.zoxy.test",
             .alpn_protocols = options.client_alpn,
@@ -623,26 +640,29 @@ fn retryRecord(out: []u8, group: u16) []const u8 {
     return out[0 .. record.header_bytes + retry.len];
 }
 
-test "§4.1.4: a retry naming the group we already shared is illegal" {
+test "§4.1.4: a retry naming a group we already shared is illegal" {
     // The shape §4.1.4 calls out by name: "the client MUST abort ... if
     // the HelloRetryRequest would not result in any change in the
-    // ClientHello". We shared x25519, so being asked for x25519 again is
-    // a server that would loop us. Answering `HandshakeFailure` — which
-    // this client did for *every* retry when it could answer none — said
-    // "I cannot", where the truth is "you may not".
-    var buffers: Buffers = .{};
-    var harness: Harness = undefined;
-    try harness.init(.{ .retry_private = @splat(0x71) });
-    defer harness.deinit();
-    _ = harness.client.start(&buffers.client_out);
+    // ClientHello". The default hello shares the hybrid and x25519, so
+    // being asked for either again is a server that would loop us — the
+    // second share as much as the first. Answering `HandshakeFailure` —
+    // which this client did for *every* retry when it could answer none —
+    // said "I cannot", where the truth is "you may not".
+    for ([_]u16{ client_hello_mod.group_x25519_mlkem768, client_hello_mod.group_x25519 }) |shared| {
+        var buffers: Buffers = .{};
+        var harness: Harness = undefined;
+        try harness.init(.{ .retry_private = @splat(0x71) });
+        defer harness.deinit();
+        _ = harness.client.start(&buffers.client_out);
 
-    var wire_buffer: [record.header_bytes + server_messages.server_hello_bytes_max]u8 = undefined;
-    const retry = retryRecord(&wire_buffer, client_hello_mod.group_x25519);
-    try testing.expectError(
-        error.IllegalRetry,
-        harness.client.handleRecord(retry, &buffers.scratch),
-    );
-    try testing.expectEqual(ClientHandshake.State.failed, harness.client.state);
+        var wire_buffer: [record.header_bytes + server_messages.server_hello_bytes_max]u8 = undefined;
+        const retry = retryRecord(&wire_buffer, shared);
+        try testing.expectError(
+            error.IllegalRetry,
+            harness.client.handleRecord(retry, &buffers.scratch),
+        );
+        try testing.expectEqual(ClientHandshake.State.failed, harness.client.state);
+    }
 }
 
 test "§4.1.4: a retry into a group we advertised produces a second hello" {
@@ -652,8 +672,8 @@ test "§4.1.4: a retry into a group we advertised produces a second hello" {
     defer harness.deinit();
     const first = harness.client.start(&buffers.client_out);
     const first_hello = try client_hello_mod.parse(first[record.header_bytes..]);
-    // The offer that makes a retry legal at all: three groups advertised,
-    // one share. A client that advertises only what it shares cannot be
+    // The offer that makes a retry legal at all: four groups advertised,
+    // two shares. A client that advertises only what it shares cannot be
     // retried, which is a way of being untestable (DESIGN.md §1).
     try testing.expect(first_hello.supportsGroup(client_hello_mod.group_secp256r1));
     try testing.expectEqual(@as(?[]const u8, null), first_hello.keyShareFor(client_hello_mod.group_secp256r1));
@@ -673,9 +693,12 @@ test "§4.1.4: a retry into a group we advertised produces a second hello" {
         return error.TestExpectedShare;
     try testing.expectEqual(@as(usize, 65), share.len);
     try testing.expectEqual(@as(u8, 0x04), share[0]);
-    // And the old one is gone: two shares would re-open the loop §4.1.4
-    // closes.
+    // And the old ones are gone, both of them: §4.1.2 has the second
+    // hello carry the named share alone, and a leftover would re-open
+    // the loop §4.1.4 closes.
+    try testing.expectEqual(@as(u8, 1), second.key_share_count);
     try testing.expectEqual(@as(?[]const u8, null), second.keyShareFor(client_hello_mod.group_x25519));
+    try testing.expectEqual(@as(?[]const u8, null), second.keyShareFor(client_hello_mod.group_x25519_mlkem768));
 }
 
 test "a PSK whose hash is not the retry's suite is dropped, and a selected one refused" {
@@ -911,8 +934,8 @@ test "end to end through a HelloRetryRequest: working keys, data, agreeing expor
     // A server preferring curves our client does not share is the whole
     // trick, and the reason this needed a config knob before it could be
     // a test: with x25519 in its list the server takes the share it was
-    // given and never retries, and every client this library builds
-    // shares x25519.
+    // given and never retries, and the default client shares x25519
+    // beside the hybrid.
     var buffers: Buffers = .{};
     var harness: Harness = undefined;
     try harness.init(.{
@@ -941,6 +964,280 @@ test "end to end through a HelloRetryRequest: working keys, data, agreeing expor
     const pong_event = (try harness.client.handleRecord(pong, &buffers.scratch)).?;
     try testing.expectEqualSlices(u8, "and back", pong_event.application_data);
     try expectExportAgreement(&harness.server, &harness.client);
+}
+
+/// Data both ways over a connected pair, then the kTLS exports compared:
+/// the proof that both machines derived one set of keys, not merely that
+/// each reached `connected`.
+fn expectWorkingKeys(harness: *Harness, buffers: *Buffers) !void {
+    const ping = try harness.client.sendApplicationData("client to server", &buffers.client_out);
+    const ping_event = (try harness.server.handleRecord(ping, &buffers.server_out)).?;
+    try testing.expectEqualSlices(u8, "client to server", ping_event.application_data);
+    const pong = try harness.server.sendApplicationData("server to client", &buffers.server_out);
+    const pong_event = (try harness.client.handleRecord(pong, &buffers.scratch)).?;
+    try testing.expectEqualSlices(u8, "server to client", pong_event.application_data);
+    try expectExportAgreement(&harness.server, &harness.client);
+}
+
+test "X25519MLKEM768 end to end: the hybrid is what both ends key under, with no retry" {
+    // RFC 10024 between our two machines: a server that names the hybrid
+    // takes the client's first share, the 64-byte secret goes into §7.1's
+    // schedule on both sides, and the keys work. The backend's KAT pins
+    // each half to std; this pins the halves to each other through the
+    // real state machines, transcript and all.
+    var buffers: Buffers = .{};
+    var harness: Harness = undefined;
+    try harness.init(.{ .server_groups = &client_hello_mod.groups_supported });
+    defer harness.deinit();
+    try harness.connect(&buffers);
+
+    try testing.expect(!harness.client.retried);
+    try testing.expectEqual(backend.Group.x25519_mlkem768, harness.server.key_share_group);
+    try testing.expectEqual(@as(u16, 0x11ec), harness.client.negotiated().?.group);
+    try testing.expect(harness.client.peer.verified);
+    // The x25519 keypair the server did not take was wiped at the
+    // ServerHello, rather than kept for the life of the connection.
+    try testing.expect(harness.client.key_shares[0] != null);
+    try testing.expect(harness.client.key_shares[1] == null);
+    try expectWorkingKeys(&harness, &buffers);
+}
+
+test "a server without the hybrid answers on the client's x25519 share, with no retry" {
+    // The reason the default first hello carries two shares: a classical
+    // server answers at once instead of retrying us into x25519, and a
+    // retry is a round trip a load generator would charge to the server.
+    var buffers: Buffers = .{};
+    {
+        // What the default hello carries: the hybrid first, at the
+        // client's length (RFC 10024 §4.1), then x25519.
+        var probe: Harness = undefined;
+        try probe.init(.{});
+        defer probe.deinit();
+        const hello = probe.client.start(&buffers.client_out);
+        const offered = try client_hello_mod.parse(hello[record.header_bytes..]);
+        try testing.expectEqual(@as(u8, 2), offered.key_share_count);
+        try testing.expectEqual(client_hello_mod.group_x25519_mlkem768, offered.key_shares[0].group);
+        try testing.expectEqual(@as(usize, 1216), offered.key_shares[0].share.len);
+        try testing.expectEqual(client_hello_mod.group_x25519, offered.key_shares[1].group);
+        try testing.expect(offered.supportsGroup(client_hello_mod.group_x25519_mlkem768));
+        try testing.expect(offered.supportsGroup(client_hello_mod.group_secp384r1));
+    }
+    var harness: Harness = undefined;
+    try harness.init(.{});
+    defer harness.deinit();
+    try harness.connect(&buffers);
+
+    try testing.expect(!harness.client.retried);
+    try testing.expectEqual(backend.Group.x25519, harness.server.key_share_group);
+    try testing.expectEqual(client_hello_mod.group_x25519, harness.client.negotiated().?.group);
+    try testing.expect(harness.client.key_shares[0] == null);
+    try testing.expect(harness.client.key_shares[1] != null);
+    try expectWorkingKeys(&harness, &buffers);
+}
+
+test "a server that wants the hybrid retries a client that did not share it" {
+    // §4.1.4 into the hybrid: a client sharing x25519 alone, but
+    // advertising the hybrid, is asked for it and answers with
+    // `retry_key_share_private` — all 96 bytes of it, which is the size
+    // the retry field had to grow to.
+    var buffers: Buffers = .{};
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .server_groups = &.{client_hello_mod.group_x25519_mlkem768},
+        .client_key_shares = &.{client_hello_mod.group_x25519},
+        .retry_private = @as([95]u8, @splat(0x5c)) ++ [_]u8{0x01},
+    });
+    defer harness.deinit();
+    try harness.connect(&buffers);
+
+    try testing.expect(harness.client.retried);
+    try testing.expectEqual(backend.Group.x25519_mlkem768, harness.server.key_share_group);
+    try testing.expectEqual(@as(u16, 0x11ec), harness.client.negotiated().?.group);
+    try expectWorkingKeys(&harness, &buffers);
+}
+
+/// A ServerHello naming `group` with `share` as its key_share, framed as
+/// a record. Built by hand so the share's length is the test's to choose:
+/// `server_messages.serverHello` asserts the right one, which is the
+/// point of it and the opposite of what a forgery needs.
+fn forgedServerHello(out: []u8, group: u16, share: []const u8) []const u8 {
+    var builder = wire.Builder.init(out[record.header_bytes..]);
+    const message = handshake.beginMessage(&builder, .server_hello);
+    builder.putU16(0x0303);
+    builder.putSlice(&@as([32]u8, @splat(0x5e)));
+    // The harness client's session id, echoed (§4.1.3).
+    builder.putByte(32);
+    builder.putSlice(&@as([32]u8, @splat(0x44)));
+    builder.putU16(@backingInt(cipher_suite.CipherSuite.aes_128_gcm_sha256));
+    builder.putByte(0);
+    const extensions = builder.markU16();
+    builder.putU16(51); // key_share
+    const key_share = builder.markU16();
+    builder.putU16(group);
+    builder.putU16(@intCast(share.len));
+    builder.putSlice(share);
+    builder.patchU16(key_share);
+    builder.putU16(43); // supported_versions: 1.3
+    builder.putU16(2);
+    builder.putU16(0x0304);
+    builder.patchU16(extensions);
+    handshake.endMessage(&builder, message);
+    const body = builder.written();
+    record.writeHeader(
+        .{ .content_type = .handshake, .length = @intCast(body.len) },
+        out[0..record.header_bytes],
+    );
+    return out[0 .. record.header_bytes + body.len];
+}
+
+test "§4.1.2: a cookie-only retry re-sends both shares, the same keypairs" {
+    // A retry carrying a cookie and no key_share asks for the same hello
+    // again with the cookie in it (§4.1.2), so CH2 carries *both* of
+    // CH1's shares, byte for byte — built from the keypairs already
+    // live, not re-derived — and either may still be answered.
+    var buffers: Buffers = .{};
+    var harness: Harness = undefined;
+    try harness.init(.{});
+    defer harness.deinit();
+    const first = harness.client.start(&buffers.client_out);
+    var first_copy: [record.wire_record_bytes_max]u8 = undefined;
+    @memcpy(first_copy[0..first.len], first);
+    const ch1 = try client_hello_mod.parse(first_copy[record.header_bytes..first.len]);
+
+    // A HelloRetryRequest with a cookie and no key_share, by hand:
+    // `server_messages.helloRetryRequest` always names a group.
+    var retry_buffer: [record.header_bytes + 128]u8 = undefined;
+    var builder = wire.Builder.init(retry_buffer[record.header_bytes..]);
+    const message = handshake.beginMessage(&builder, .server_hello);
+    builder.putU16(0x0303);
+    builder.putSlice(&server_messages.hello_retry_magic);
+    builder.putByte(32);
+    builder.putSlice(&@as([32]u8, @splat(0x44)));
+    builder.putU16(@backingInt(cipher_suite.CipherSuite.aes_128_gcm_sha256));
+    builder.putByte(0);
+    const extensions = builder.markU16();
+    builder.putU16(43); // supported_versions: 1.3
+    builder.putU16(2);
+    builder.putU16(0x0304);
+    builder.putU16(44); // cookie
+    builder.putU16(2 + 6);
+    builder.putU16(6);
+    builder.putSlice("crumbs");
+    builder.patchU16(extensions);
+    handshake.endMessage(&builder, message);
+    const body = builder.written();
+    record.writeHeader(
+        .{ .content_type = .handshake, .length = @intCast(body.len) },
+        retry_buffer[0..record.header_bytes],
+    );
+    const retry = retry_buffer[0 .. record.header_bytes + body.len];
+
+    const event = (try harness.client.handleRecord(retry, &buffers.scratch)).?;
+    try testing.expect(harness.client.retried);
+    const ch2 = try client_hello_mod.parse(lastRecord(event.send)[record.header_bytes..]);
+    try testing.expectEqual(@as(u8, 2), ch2.key_share_count);
+    for (ch1.key_shares[0..ch1.key_share_count], 0..) |entry, index| {
+        try testing.expectEqual(entry.group, ch2.key_shares[index].group);
+        try testing.expectEqualSlices(u8, entry.share, ch2.key_shares[index].share);
+    }
+    // Both keypairs still live, so a ServerHello may name either, and
+    // `share_group` has not been moved by a retry that named none.
+    try testing.expect(harness.client.key_shares[0] != null);
+    try testing.expect(harness.client.key_shares[1] != null);
+    try testing.expectEqual(client_hello_mod.group_x25519_mlkem768, harness.client.share_group);
+    try testing.expectEqual(ClientHandshake.State.awaiting_server_hello, harness.client.state);
+}
+
+test "a ServerHello share the client cannot use is illegal_parameter, before any key work" {
+    // §4.2.8: the server's share is "in the same group as one of the
+    // client's shares", and RFC 10024 §4.2 fixes the hybrid's length at
+    // the *server's* 1120 bytes. Each case is refused at the ServerHello,
+    // as `BadServerHello` — illegal_parameter, never an assertion.
+    const default_shares = &ClientHandshake.key_shares_default;
+    const Case = struct { key_shares: []const u16, group: u16, share_bytes: u16 };
+    const cases = [_]Case{
+        // The hybrid at the client's length — a peer confusing the two
+        // sides of the KEM — and one byte short of the server's.
+        .{ .key_shares = default_shares, .group = client_hello_mod.group_x25519_mlkem768, .share_bytes = 1216 },
+        .{ .key_shares = default_shares, .group = client_hello_mod.group_x25519_mlkem768, .share_bytes = 1119 },
+        // A group we advertised but sent no share for.
+        .{ .key_shares = default_shares, .group = client_hello_mod.group_secp256r1, .share_bytes = 65 },
+        // A well-formed hybrid share to a client that did not offer one,
+        // and x25519 to a client that shared only the hybrid.
+        .{ .key_shares = &.{client_hello_mod.group_x25519}, .group = client_hello_mod.group_x25519_mlkem768, .share_bytes = 1120 },
+        .{ .key_shares = &.{client_hello_mod.group_x25519_mlkem768}, .group = client_hello_mod.group_x25519, .share_bytes = 32 },
+    };
+    try testing.expectEqual(alert.Description.illegal_parameter, quic.alertFor(error.BadServerHello));
+    for (cases) |case| {
+        var buffers: Buffers = .{};
+        var harness: Harness = undefined;
+        try harness.init(.{ .client_key_shares = case.key_shares });
+        defer harness.deinit();
+        _ = harness.client.start(&buffers.client_out);
+
+        // A SEC1 prefix, so the P-256 case is refused for its group and
+        // not for its encoding.
+        var share: [backend.group_client_share_bytes_max]u8 = @splat(0x09);
+        share[0] = 0x04;
+        var wire_buffer: [record.header_bytes + server_messages.server_hello_bytes_max + 128]u8 = undefined;
+        const forged = forgedServerHello(&wire_buffer, case.group, share[0..case.share_bytes]);
+        try testing.expectError(error.BadServerHello, harness.client.handleRecord(forged, &buffers.scratch));
+        try testing.expectEqual(ClientHandshake.State.failed, harness.client.state);
+        try testing.expect(harness.client.negotiated() == null);
+    }
+}
+
+test "the server refuses a hybrid share it cannot use, and says illegal_parameter" {
+    // The server's side of RFC 10024 §4.1–§4.2: a share at the wrong
+    // length is refused at parse; an encapsulation key that fails FIPS
+    // 203 §7.2's modulus check, or an X25519 half that is the all-zero
+    // low-order point, is refused at encapsulation. All of it is peer
+    // input, so all of it is an error and none of it an assertion.
+    var real = try backend.KeyShare.init(.x25519_mlkem768, &client_key_share_private[0]);
+    defer real.deinit();
+    const Case = struct { mutate: enum { truncated_to_server_length, unreduced, zero_x25519 }, expected: quic.HandshakeError };
+    const cases = [_]Case{
+        .{ .mutate = .truncated_to_server_length, .expected = error.BadKeyShare },
+        .{ .mutate = .unreduced, .expected = error.IdentityElement },
+        .{ .mutate = .zero_x25519, .expected = error.IdentityElement },
+    };
+    for (cases) |case| {
+        try testing.expectEqual(alert.Description.illegal_parameter, quic.alertFor(case.expected));
+        var share: [backend.group_client_share_bytes_max]u8 = real.publicValue()[0..backend.group_client_share_bytes_max].*;
+        var share_bytes: usize = share.len;
+        switch (case.mutate) {
+            .truncated_to_server_length => share_bytes = backend.group_server_share_bytes_max,
+            .unreduced => {
+                // The first coefficient set to q itself, 0xd01.
+                share[0] = 0x01;
+                share[1] = (share[1] & 0xf0) | 0x0d;
+            },
+            .zero_x25519 => @memset(share[1184..], 0),
+        }
+        var hello_storage: [client_messages.hello_bytes_max]u8 = undefined;
+        const hello = client_messages.clientHello(&hello_storage, &.{
+            .random = &@as([32]u8, @splat(0x07)),
+            .session_id = &.{},
+            .shares = &.{.{ .group = client_hello_mod.group_x25519_mlkem768, .share = share[0..share_bytes] }},
+            .signature_schemes = &client_messages.signature_schemes_default,
+            .groups = &.{client_hello_mod.group_x25519_mlkem768},
+        });
+        var hello_record: [record.wire_record_bytes_max]u8 = undefined;
+        record.writeHeader(
+            .{ .content_type = .handshake, .length = @intCast(hello.len) },
+            hello_record[0..record.header_bytes],
+        );
+        @memcpy(hello_record[record.header_bytes..][0..hello.len], hello);
+
+        var buffers: Buffers = .{};
+        var harness: Harness = undefined;
+        try harness.init(.{ .server_groups = &client_hello_mod.groups_supported });
+        defer harness.deinit();
+        try testing.expectError(
+            case.expected,
+            harness.server.handleRecord(hello_record[0 .. record.header_bytes + hello.len], &buffers.server_out),
+        );
+    }
 }
 
 test "§4.1.3: a narrowed offer is what the hello carries, and what both ends key under" {
