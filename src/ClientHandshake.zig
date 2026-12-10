@@ -93,6 +93,11 @@ retried: bool,
 /// The group our *current* key_share is for — x25519 on the first hello,
 /// whatever the retry named on the second.
 share_group: u16,
+/// Whether a ServerHello has been accepted, which is what makes
+/// `negotiated` answerable. Not inferred from `ladder`: a retry builds
+/// the ladder one message earlier, naming a suite before any key
+/// exchange has been agreed.
+server_hello_accepted: bool,
 /// The keypair behind `share_group`: built once when the share is put on
 /// the wire, kept so the agreement does not rebuild it. `null` until
 /// `start`, and replaced rather than added to by a retry — CH2 carries
@@ -651,6 +656,7 @@ pub fn init(config: *const Config) ClientHandshake {
         .hello_bytes = 0,
         .retried = false,
         .share_group = client_hello.group_x25519,
+        .server_hello_accepted = false,
         .key_share = null,
         .peer_alert_description = null,
         .early_send = null,
@@ -679,6 +685,25 @@ pub fn alpnSelected(self: *const ClientHandshake) ?[]const u8 {
     const index = self.alpn_selected orelse return null;
     assert(index < self.config.alpn_protocols.len);
     return self.config.alpn_protocols[index];
+}
+
+/// What a ServerHello settles (§4.1.3, §4.2.8): the suite, and the group
+/// whose share the key exchange ran under. The version is not in it —
+/// this library speaks 1.3 and nothing else, so it would be a constant.
+pub const Negotiated = struct {
+    suite: CipherSuite,
+    /// The wire code point (§4.2.7), as `Config.groups` names groups.
+    group: u16,
+};
+
+/// The suite and group the server chose, or null until its ServerHello
+/// has been accepted. Answers for the rest of the machine's life,
+/// failure included: an embedder reporting why a handshake died after
+/// the ServerHello still wants to say what it died under.
+pub fn negotiated(self: *const ClientHandshake) ?Negotiated {
+    if (!self.server_hello_accepted) return null;
+    const ladder = self.ladder.?;
+    return .{ .suite = std.meta.activeTag(ladder), .group = self.share_group };
 }
 
 pub fn deinit(self: *ClientHandshake) void {
@@ -1338,6 +1363,7 @@ fn handleServerHello(self: *ClientHandshake, message: []const u8, out: []u8) Err
         },
     }
     // §Appendix A.1: ServerHello leaves WAIT_SH for WAIT_EE.
+    self.server_hello_accepted = true;
     self.state = .awaiting_encrypted_extensions;
     return null;
 }

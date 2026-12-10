@@ -927,6 +927,9 @@ test "end to end through a HelloRetryRequest: working keys, data, agreeing expor
     try testing.expect(harness.client.retried);
     try testing.expectEqual(backend.Group.secp256r1, harness.server.key_share_group);
     try testing.expectEqual(client_hello_mod.group_secp256r1, harness.client.share_group);
+    // And what the embedder is told is the retried group, not the x25519
+    // share the first hello carried.
+    try testing.expectEqual(client_hello_mod.group_secp256r1, harness.client.negotiated().?.group);
     try testing.expect(harness.client.peer.verified);
     try testing.expectEqualSlices(u8, "http/1.1", harness.client.alpnSelected().?);
 
@@ -957,8 +960,15 @@ test "§4.1.3: a narrowed offer is what the hello carries, and what both ends ke
         // Again from the top: `connect` sends its own first flight.
         harness.deinit();
         try harness.init(.{ .client_cipher_suites = &.{suite} });
+        // Nothing is settled before the ServerHello, so nothing is said.
+        try testing.expectEqual(@as(?ClientHandshake.Negotiated, null), harness.client.negotiated());
         try harness.connect(&buffers);
         try testing.expectEqual(suite, std.meta.activeTag(harness.client.ladder.?));
+        // The accessor reports what was keyed, not the offer's first
+        // entry or a constant: AES-128-GCM is neither of these suites.
+        const settled = harness.client.negotiated().?;
+        try testing.expectEqual(suite, settled.suite);
+        try testing.expectEqual(client_hello_mod.group_x25519, settled.group);
         const ping = try harness.client.sendApplicationData("under one suite", &buffers.client_out);
         const ping_event = (try harness.server.handleRecord(ping, &buffers.server_out)).?;
         try testing.expectEqualSlices(u8, "under one suite", ping_event.application_data);
