@@ -1,6 +1,6 @@
 //! The libcrypto primitive backend: AEAD record protection, RFC 9001
-//! packet and header protection, X25519, and the SHA-2 compression under
-//! the transcript, HKDF and HMAC.
+//! packet and header protection, X25519, ECDH, ML-KEM-768, and the SHA-2
+//! compression under the transcript, HKDF and HMAC.
 //!
 //! This file and `c.zig` are the codebase's entire C surface. The division
 //! of trust is DESIGN.md §2: constant-time primitives come from the
@@ -14,11 +14,14 @@
 //! both are length-checked by the caller before they get here — see the
 //! note on `ClientHandshake.verifyEcdsa` for why that trade was taken.
 //!
-//! Allocation: `EVP_CIPHER_CTX_new` and the X25519 `EVP_PKEY` objects go
-//! through libcrypto's allocator, which the embedder redirects to a fixed
-//! heap via `mem_hooks` at startup. AEAD contexts are created once per
-//! traffic key and reused per record; the X25519 objects live only for the
-//! duration of one handshake's key agreement. QUIC's `PacketAead` and
+//! Allocation: `EVP_CIPHER_CTX_new` and the key-exchange `EVP_PKEY`
+//! objects go through libcrypto's allocator, which the embedder redirects
+//! to a fixed heap via `mem_hooks` at startup. AEAD contexts are created
+//! once per traffic key and reused per record; the key-exchange objects
+//! live only for the duration of one call — ML-KEM's included, which is
+//! why the client's decapsulation key is rebuilt from its seed at
+//! agreement rather than held across the round trip (see `KeyShare`).
+//! QUIC's `PacketAead` and
 //! `HeaderProtection` follow the record rule: one context per key, made
 //! once, reused for every packet under it. `Sha256`/`Sha384` allocate
 //! nothing: their context is a value the caller holds.
@@ -36,7 +39,12 @@ pub const Error = error{
     LibcryptoFailed,
     /// AEAD tag mismatch. The one error an attacker can cause at will.
     AuthenticationFailed,
-    /// A degenerate key-agreement result (RFC 8446 §7.4.2's all-zero abort).
+    /// A degenerate key-agreement result (RFC 8446 §7.4.2's all-zero
+    /// abort), or a peer's key-exchange value the group itself refuses: a
+    /// share of the wrong length, a point off the curve, an ML-KEM
+    /// encapsulation key that fails FIPS 203 §7.2's modulus check. One
+    /// name because RFC 8446 §4.2.8.2 and RFC 10024 §4.2–§4.3 give all of
+    /// them one answer, illegal_parameter.
     IdentityElement,
 };
 
@@ -550,46 +558,116 @@ pub fn x25519Shared(
     if (std.mem.allEqual(u8, out, 0)) return error.IdentityElement;
 }
 
-/// Recover the public half of an X25519 private key.
+/// FIPS 203's ML-KEM-768 sizes (§8, Table 3), of which the hybrid's own
+/// sizes are sums. A namespace rather than loose constants so a reader
+/// sees which standard each number belongs to.
+const ml_kem_768 = struct {
+    /// FIPS 203 §7.1's `d ‖ z`: the whole of key generation's input.
+    const seed_bytes: u8 = 64;
+    /// FIPS 203 §7.2's `m`: the whole of encapsulation's randomness.
+    const encapsulation_seed_bytes: u8 = 32;
+    const encapsulation_key_bytes: u16 = 1184;
+    const ciphertext_bytes: u16 = 1088;
+    const shared_bytes: u8 = 32;
+    /// libcrypto's name for the parameter set, `LN_ML_KEM_768`.
+    const algorithm: [:0]const u8 = "ML-KEM-768";
+};
+
+comptime {
+    // std's ML-KEM shares no code with libcrypto's, and its sizes are the
+    // standard's own arithmetic rather than a table someone copied; the
+    // two agreeing is the check that these were not mistyped.
+    const Std = std.crypto.kem.ml_kem.MLKem768;
+    assert(Std.seed_length == ml_kem_768.seed_bytes);
+    assert(Std.encaps_seed_length == ml_kem_768.encapsulation_seed_bytes);
+    assert(Std.PublicKey.encoded_length == ml_kem_768.encapsulation_key_bytes);
+    assert(Std.ciphertext_length == ml_kem_768.ciphertext_bytes);
+    assert(Std.shared_length == ml_kem_768.shared_bytes);
+}
+
 /// The key-exchange groups zssl offers, and the sizes each implies.
 /// x25519 is the one every peer has; the two NIST curves are here
 /// because half the TLS test corpora in existence assume secp256r1, and
 /// because a terminating proxy meets clients that offer nothing else.
+/// X25519MLKEM768 (RFC 10024, draft-ietf-tls-ecdhe-mlkem) is the hybrid
+/// Chrome, Firefox and OpenSSL 3.5 offer by default: ML-KEM-768 (FIPS
+/// 203) beside X25519, so the session holds if either half does.
+///
+/// The hybrid is a KEM rather than a Diffie–Hellman, and that is the
+/// shape of every size below. The two sides no longer send the same kind
+/// of value or keep the same kind of secret: the client sends an
+/// encapsulation key and keeps the seed that made it, the server sends a
+/// ciphertext made *from* that key and keeps the randomness it encrypted
+/// under. So each size is asked of a side by name, and the classical
+/// groups — where a Diffie–Hellman is a KEM whose ciphertext is the
+/// server's own public value — answer the same number twice.
 pub const Group = enum(u16) {
     secp256r1 = 0x0017,
     secp384r1 = 0x0018,
     x25519 = 0x001d,
+    /// RFC 10024 §7.1's code point.
+    x25519_mlkem768 = 0x11ec,
 
     pub fn fromWire(wire: u16) ?Group {
         return std.enums.fromInt(Group, wire);
     }
 
-    /// The scalar an embedder supplies. Each curve's own order size —
-    /// never a hash of something shorter, because the entropy policy is
-    /// the embedder's and silently stretching it would take that away.
-    pub fn privateBytes(group: Group) u8 {
+    /// What the embedder supplies to build a ClientHello share. Each
+    /// curve's own order size — never a hash of something shorter,
+    /// because the entropy policy is the embedder's and silently
+    /// stretching it would take that away. For the hybrid, FIPS 203's
+    /// key-generation seed `d ‖ z` and then the X25519 scalar, in the
+    /// order RFC 10024 §4.1 puts their public halves on the wire.
+    pub fn clientPrivateBytes(group: Group) u8 {
         return switch (group) {
             .x25519, .secp256r1 => 32,
             .secp384r1 => 48,
+            .x25519_mlkem768 => ml_kem_768.seed_bytes + x25519_key_bytes,
         };
     }
 
-    /// What goes on the wire in a KeyShareEntry: a raw u-coordinate for
-    /// x25519, an uncompressed SEC1 point for the NIST curves (§4.2.8.2).
-    pub fn publicBytes(group: Group) u8 {
+    /// What the embedder supplies to answer a client's share: the same
+    /// scalar a client would for the classical groups, and for the hybrid
+    /// FIPS 203's encapsulation randomness `m` and then the X25519 scalar.
+    pub fn serverPrivateBytes(group: Group) u8 {
         return switch (group) {
-            .x25519 => 32,
+            .x25519, .secp256r1, .secp384r1 => group.clientPrivateBytes(),
+            .x25519_mlkem768 => ml_kem_768.encapsulation_seed_bytes + x25519_key_bytes,
+        };
+    }
+
+    /// A ClientHello KeyShareEntry's `key_exchange`: a raw u-coordinate
+    /// for x25519, an uncompressed SEC1 point for the NIST curves
+    /// (§4.2.8.2), and for the hybrid the ML-KEM-768 encapsulation key
+    /// followed by the X25519 share (RFC 10024 §4.1).
+    pub fn clientShareBytes(group: Group) u16 {
+        return switch (group) {
+            .x25519 => x25519_key_bytes,
             .secp256r1 => 65,
             .secp384r1 => 97,
+            .x25519_mlkem768 => ml_kem_768.encapsulation_key_bytes + x25519_key_bytes,
         };
     }
 
-    /// The ECDH output §7.4.2 feeds the key schedule: the x-coordinate
-    /// alone, at the curve's field size.
+    /// A ServerHello's: the server's own public value for the classical
+    /// groups, and for the hybrid the ML-KEM-768 ciphertext followed by
+    /// the X25519 share (RFC 10024 §4.2).
+    pub fn serverShareBytes(group: Group) u16 {
+        return switch (group) {
+            .x25519, .secp256r1, .secp384r1 => group.clientShareBytes(),
+            .x25519_mlkem768 => ml_kem_768.ciphertext_bytes + x25519_key_bytes,
+        };
+    }
+
+    /// What §7.4.2 feeds the key schedule: the ECDH x-coordinate at the
+    /// curve's field size, and for the hybrid the ML-KEM shared secret
+    /// followed by X25519's (RFC 10024 §4.3 — ML-KEM first, which is the
+    /// reverse of the name and the opposite of SecP256r1MLKEM768).
     pub fn sharedBytes(group: Group) u8 {
         return switch (group) {
             .x25519, .secp256r1 => 32,
             .secp384r1 => 48,
+            .x25519_mlkem768 => ml_kem_768.shared_bytes + x25519_key_bytes,
         };
     }
 
@@ -597,7 +675,8 @@ pub const Group = enum(u16) {
         return switch (group) {
             .secp256r1 => c.NID_X9_62_prime256v1,
             .secp384r1 => c.NID_secp384r1,
-            .x25519 => unreachable, // Not an EC group in libcrypto's sense.
+            // Not EC groups in libcrypto's sense.
+            .x25519, .x25519_mlkem768 => unreachable,
         };
     }
 
@@ -606,25 +685,66 @@ pub const Group = enum(u16) {
             // libcrypto's own spelling: P-256 is "prime256v1" there.
             .secp256r1 => "prime256v1",
             .secp384r1 => "secp384r1",
-            .x25519 => unreachable, // Not an EC group in libcrypto's sense.
+            // Not EC groups in libcrypto's sense.
+            .x25519, .x25519_mlkem768 => unreachable,
         };
     }
 };
 
-pub const group_private_bytes_max: u8 = 48;
-pub const group_public_bytes_max: u8 = 97;
-pub const group_shared_bytes_max: u8 = 48;
+/// Each side's widest value, so a caller can size a fixed buffer without
+/// knowing which group the peer will pick. Five numbers where there used
+/// to be three, because the hybrid made "the private key" and "the share"
+/// mean two different things per side; one maximum across both would
+/// make a server carry the client's 96 bytes and promise it needs them.
+pub const group_client_private_bytes_max: u8 = 96;
+pub const group_server_private_bytes_max: u8 = 64;
+pub const group_client_share_bytes_max: u16 = 1216;
+pub const group_server_share_bytes_max: u16 = 1120;
+pub const group_shared_bytes_max: u8 = 64;
 
-/// The public half of `private_key` under `group`, written into `out`.
-pub fn keySharePublic(group: Group, private_key: []const u8, out: []u8) Error![]u8 {
-    assert(private_key.len == group.privateBytes());
-    assert(out.len >= group.publicBytes());
-    if (group == .x25519) {
-        try x25519Public(private_key[0..x25519_key_bytes], out[0..x25519_key_bytes]);
-        return out[0..x25519_key_bytes];
+comptime {
+    // Each maximum is exactly the widest group's, not merely at least it:
+    // these size per-connection buffers, so slack is memory per session.
+    var client_private: u8 = 0;
+    var server_private: u8 = 0;
+    var client_share: u16 = 0;
+    var server_share: u16 = 0;
+    var shared: u8 = 0;
+    for (std.enums.values(Group)) |group| {
+        client_private = @max(client_private, group.clientPrivateBytes());
+        server_private = @max(server_private, group.serverPrivateBytes());
+        client_share = @max(client_share, group.clientShareBytes());
+        server_share = @max(server_share, group.serverShareBytes());
+        shared = @max(shared, group.sharedBytes());
     }
+    assert(client_private == group_client_private_bytes_max);
+    assert(server_private == group_server_private_bytes_max);
+    assert(client_share == group_client_share_bytes_max);
+    assert(server_share == group_server_share_bytes_max);
+    assert(shared == group_shared_bytes_max);
+}
+
+/// The ClientHello share `private_key` implies under `group`, written
+/// into `out`: the public half for the classical groups, and for the
+/// hybrid the encapsulation key ML-KEM KeyGen derives from the seed
+/// followed by the X25519 public value (RFC 10024 §4.1).
+pub fn keySharePublic(group: Group, private_key: []const u8, out: []u8) Error![]u8 {
+    assert(private_key.len == group.clientPrivateBytes());
+    assert(out.len >= group.clientShareBytes());
     errdefer clearErrorQueue();
-    return ecPublicFromScalar(group, private_key, out);
+    const share = out[0..group.clientShareBytes()];
+    switch (group) {
+        .x25519 => try x25519Public(private_key[0..x25519_key_bytes], share[0..x25519_key_bytes]),
+        .secp256r1, .secp384r1 => _ = try ecPublicFromScalar(group, private_key, share),
+        .x25519_mlkem768 => {
+            const seed = private_key[0..ml_kem_768.seed_bytes];
+            const scalar = private_key[ml_kem_768.seed_bytes..][0..x25519_key_bytes];
+            try mlKemPublic(seed, share[0..ml_kem_768.encapsulation_key_bytes]);
+            try x25519Public(scalar, share[ml_kem_768.encapsulation_key_bytes..][0..x25519_key_bytes]);
+        },
+    }
+    assert(share.len == group.clientShareBytes());
+    return share;
 }
 
 /// scalar × G, as an uncompressed SEC1 point.
@@ -654,12 +774,15 @@ fn ecPublicFromScalar(group: Group, private_key: []const u8, out: []u8) Error![]
         out.len,
         null,
     );
-    if (written != group.publicBytes()) return error.LibcryptoFailed;
+    if (written != group.clientShareBytes()) return error.LibcryptoFailed;
     return out[0..written];
 }
 
-/// One party's key-exchange keypair: the embedder's scalar, and the
-/// public value it implies, computed once and kept.
+/// The client's key-exchange keypair for one ClientHello share: the
+/// embedder's private material, and the share it implies, computed once
+/// and kept. It is also the server's own keypair for the Diffie–Hellman
+/// groups, where the two sides hold the same kind of key — `encapsulate`
+/// builds one there and nowhere else.
 ///
 /// The two halves are bundled because OpenSSL 3 offers no way to build a
 /// private-key object *without* deriving its public one. For X25519,
@@ -679,27 +802,39 @@ fn ecPublicFromScalar(group: Group, private_key: []const u8, out: []u8) Error![]
 /// bad record MAC — the same shape as the key-selection bug
 /// `ClientHandshake` records in its own comment.
 ///
-/// The scalar is copied in. The embedder's original outlives this
-/// (`Config` owns it); `deinit` zeroes the copy.
+/// For the hybrid the bundle is 96 bytes of private material and the
+/// 1216-byte share, and the ML-KEM half is deliberately *not* kept as a
+/// libcrypto object between the hello and the agreement. Holding the
+/// `EVP_PKEY` would save one ML-KEM key generation at agreement, and cost
+/// the embedder's fixed libcrypto heap the expanded key — the matrix, `t`
+/// and `s`, several KiB — for every handshake waiting a round trip on its
+/// ServerHello, which for a load generator is every connection it has.
+/// Rebuilding it from the 64-byte seed keeps §3's rule that libcrypto
+/// objects live inside one call; importing the expanded decapsulation key
+/// instead would be no cheaper and draws randomness (`mlKemFromSeed`).
+///
+/// The private material is copied in. The embedder's original outlives
+/// this (`Config` owns it); `deinit` zeroes the copy.
 pub const KeyShare = struct {
     group: Group,
-    private: [group_private_bytes_max]u8,
-    public: [group_public_bytes_max]u8,
+    private: [group_client_private_bytes_max]u8,
+    public: [group_client_share_bytes_max]u8,
 
     pub fn init(group: Group, private_key: []const u8) Error!KeyShare {
-        assert(private_key.len == group.privateBytes());
+        assert(private_key.len == group.clientPrivateBytes());
         var share: KeyShare = undefined;
         share.group = group;
         @memset(&share.private, 0);
         @memcpy(share.private[0..private_key.len], private_key);
         errdefer std.crypto.secureZero(u8, &share.private);
         @memset(&share.public, 0);
-        // The one multiplication. Everything else here exists so that it
-        // happens exactly once.
+        // The one multiplication — for the hybrid, one key generation and
+        // one multiplication. Everything else here exists so that it
+        // happens exactly once before the hello goes out.
         const public = try keySharePublic(group, private_key, &share.public);
-        assert(public.len == group.publicBytes());
+        assert(public.len == group.clientShareBytes());
         assert(share.group == group);
-        // A point that came back all zero is not a point, and every caller
+        // A share that came back all zero is not a key, and every caller
         // is about to put this on the wire as its KeyShareEntry.
         assert(!std.mem.allEqual(u8, public, 0));
         return share;
@@ -710,65 +845,92 @@ pub const KeyShare = struct {
         self.* = undefined;
     }
 
-    /// What goes in the KeyShareEntry.
+    /// What goes in the ClientHello's KeyShareEntry.
     pub fn publicValue(self: *const KeyShare) []const u8 {
-        return self.public[0..self.group.publicBytes()];
+        return self.public[0..self.group.clientShareBytes()];
     }
 
     fn privateValue(self: *const KeyShare) []const u8 {
-        return self.private[0..self.group.privateBytes()];
+        return self.private[0..self.group.clientPrivateBytes()];
     }
 
-    /// §7.4.2's shared secret: X25519's raw output, or the x-coordinate
-    /// of the ECDH point. An all-zero result is `IdentityElement`, the
-    /// abort §7.4.2 names, and libcrypto refuses a point off the curve
-    /// for us.
-    pub fn agree(self: *const KeyShare, peer_public: []const u8, out: []u8) Error![]u8 {
+    /// §7.4.2's shared secret from the server's share: X25519's raw
+    /// output, the x-coordinate of the ECDH point, or for the hybrid the
+    /// ML-KEM shared secret followed by X25519's (RFC 10024 §4.3). An
+    /// all-zero X25519 result is `IdentityElement`, the abort §7.4.2
+    /// names, and libcrypto refuses a point off the curve for us.
+    pub fn agree(self: *const KeyShare, server_share: []const u8, out: []u8) Error![]u8 {
         assert(out.len >= self.group.sharedBytes());
         errdefer clearErrorQueue();
         // A peer value of the wrong length never reaches libcrypto: the
         // length is the peer's to choose and this is the boundary that
-        // checks it (DESIGN.md §2).
-        if (peer_public.len != self.group.publicBytes()) return error.IdentityElement;
-
-        const pkey = if (self.group == .x25519)
-            try x25519FromKeypair(
+        // checks it (DESIGN.md §2). For the hybrid it is also RFC 10024
+        // §4.2's ciphertext-length check, which is all FIPS 203 §7.3
+        // asks of a decapsulator before it starts.
+        if (server_share.len != self.group.serverShareBytes()) return error.IdentityElement;
+        const shared = out[0..self.group.sharedBytes()];
+        // Half a secret is still a secret: the hybrid writes its X25519
+        // half before its ML-KEM half can fail.
+        errdefer std.crypto.secureZero(u8, shared);
+        switch (self.group) {
+            .x25519 => try x25519Agree(
                 self.private[0..x25519_key_bytes],
                 self.public[0..x25519_key_bytes],
-            )
-        else blk: {
-            if (peer_public[0] != 0x04) return error.IdentityElement; // §4.2.8.2: uncompressed only.
-            break :blk try ecFromKeypair(self.group, self.privateValue(), self.publicValue());
-        };
+                server_share[0..x25519_key_bytes],
+                shared[0..x25519_key_bytes],
+            ),
+            .secp256r1, .secp384r1 => try self.agreeEc(server_share, shared),
+            .x25519_mlkem768 => try self.agreeHybrid(server_share, shared),
+        }
+        assert(shared.len == self.group.sharedBytes());
+        return shared;
+    }
+
+    fn agreeEc(self: *const KeyShare, server_share: []const u8, shared: []u8) Error!void {
+        assert(self.group == .secp256r1 or self.group == .secp384r1);
+        assert(server_share.len == self.group.serverShareBytes());
+        if (server_share[0] != 0x04) return error.IdentityElement; // §4.2.8.2: uncompressed only.
+        const pkey = try ecFromKeypair(self.group, self.privateValue(), self.publicValue());
         defer c.EVP_PKEY_free(pkey);
-
-        const peer = if (self.group == .x25519)
-            c.EVP_PKEY_new_raw_public_key(
-                c.EVP_PKEY_X25519,
-                null,
-                peer_public.ptr,
-                x25519_key_bytes,
-            ) orelse return error.LibcryptoFailed
-        else
-            try ecFromPublic(self.group, peer_public);
+        const peer = try ecFromPublic(self.group, server_share);
         defer c.EVP_PKEY_free(peer);
+        const written = try derive(pkey, peer, shared);
+        if (written != self.group.sharedBytes()) return error.LibcryptoFailed;
+    }
 
-        const ctx = c.EVP_PKEY_CTX_new(pkey, null) orelse return error.LibcryptoFailed;
-        defer c.EVP_PKEY_CTX_free(ctx);
-        if (c.EVP_PKEY_derive_init(ctx) != 1) return error.LibcryptoFailed;
-        if (c.EVP_PKEY_derive_set_peer(ctx, peer) != 1) return error.IdentityElement;
-        var shared_len: usize = out.len;
-        if (c.EVP_PKEY_derive(ctx, out.ptr, &shared_len) != 1) return error.IdentityElement;
-        if (shared_len != self.group.sharedBytes()) return error.LibcryptoFailed;
-        // libcrypto already rejects the low-order X25519 result; asserting
-        // the negative space here keeps the §7.4.2 guarantee ours.
-        if (std.mem.allEqual(u8, out[0..shared_len], 0)) return error.IdentityElement;
-        return out[0..shared_len];
+    /// RFC 10024 §4.2–§4.3 from the client's side: decapsulate the
+    /// ciphertext, agree on the X25519 half, and lay the two secrets down
+    /// ML-KEM first.
+    ///
+    /// X25519 runs first in *time*, though not in the output: it is the
+    /// half that can refuse (§7.4.2's all-zero result), and refusing there
+    /// spares the ML-KEM work on a handshake that is already dead. ML-KEM
+    /// itself never refuses a ciphertext of the right length — FIPS 203's
+    /// implicit rejection answers a forged one with a secret the server
+    /// does not hold, which fails at the server's Finished instead.
+    fn agreeHybrid(self: *const KeyShare, server_share: []const u8, shared: []u8) Error!void {
+        assert(self.group == .x25519_mlkem768);
+        assert(server_share.len == ml_kem_768.ciphertext_bytes + x25519_key_bytes);
+        assert(shared.len == ml_kem_768.shared_bytes + x25519_key_bytes);
+        const seed = self.private[0..ml_kem_768.seed_bytes];
+        const scalar = self.private[ml_kem_768.seed_bytes..][0..x25519_key_bytes];
+        const x25519_public = self.public[ml_kem_768.encapsulation_key_bytes..][0..x25519_key_bytes];
+        try x25519Agree(
+            scalar,
+            x25519_public,
+            server_share[ml_kem_768.ciphertext_bytes..][0..x25519_key_bytes],
+            shared[ml_kem_768.shared_bytes..][0..x25519_key_bytes],
+        );
+        try mlKemDecapsulate(
+            seed,
+            server_share[0..ml_kem_768.ciphertext_bytes],
+            shared[0..ml_kem_768.shared_bytes],
+        );
     }
 };
 
-/// One-shot agreement, for a caller that holds no `KeyShare`: build one,
-/// use it, drop it.
+/// One-shot agreement from the client's side, for a caller that holds no
+/// `KeyShare`: build one, use it, drop it.
 ///
 /// This pays the fixed-base multiplication `KeyShare.init` does, which is
 /// exactly what holding a share avoids — so the two handshakes hold one
@@ -776,12 +938,266 @@ pub const KeyShare = struct {
 pub fn keyShareShared(
     group: Group,
     private_key: []const u8,
-    peer_public: []const u8,
+    server_share: []const u8,
     out: []u8,
 ) Error![]u8 {
     var share = try KeyShare.init(group, private_key);
     defer share.deinit();
-    return share.agree(peer_public, out);
+    return share.agree(server_share, out);
+}
+
+/// What the server's key_share answer is made of: the share its
+/// ServerHello carries and the secret both sides now hold. Both are views
+/// into the caller's buffers.
+pub const Encapsulation = struct {
+    share: []const u8,
+    shared: []const u8,
+};
+
+/// The server's half of a key exchange, KEM-shaped for every group: from
+/// the client's share and the embedder's private material, the share the
+/// ServerHello carries and the shared secret.
+///
+/// One entry point because the hybrid made the old two-step wrong. A
+/// server used to build a `KeyShare` and `agree` with the client's
+/// public value, which is right for a Diffie–Hellman: each side's public
+/// value depends on its own scalar alone. An ML-KEM ciphertext depends on
+/// the *client's* encapsulation key, so the server's share cannot exist
+/// before the client's has been read. The classical groups still run as
+/// they did underneath — a Diffie–Hellman is a KEM whose ciphertext is the
+/// server's own public value.
+pub fn encapsulate(
+    group: Group,
+    private_key: []const u8,
+    client_share: []const u8,
+    share_out: []u8,
+    shared_out: []u8,
+) Error!Encapsulation {
+    assert(private_key.len == group.serverPrivateBytes());
+    assert(share_out.len >= group.serverShareBytes());
+    assert(shared_out.len >= group.sharedBytes());
+    errdefer clearErrorQueue();
+    // The client's length, checked at the boundary that owns it, before
+    // any of it reaches libcrypto (DESIGN.md §2).
+    if (client_share.len != group.clientShareBytes()) return error.IdentityElement;
+    const share = share_out[0..group.serverShareBytes()];
+    const shared = shared_out[0..group.sharedBytes()];
+    errdefer std.crypto.secureZero(u8, shared);
+    switch (group) {
+        .x25519, .secp256r1, .secp384r1 => {
+            // One `KeyShare` for both halves of the answer. The pair used
+            // to be an agreement and a separate `keySharePublic`, which
+            // multiplied by the base point twice — once inside the
+            // agreement, discarded, and once for the share on the wire.
+            assert(group.serverPrivateBytes() == group.clientPrivateBytes());
+            var key_share = try KeyShare.init(group, private_key);
+            defer key_share.deinit();
+            _ = try key_share.agree(client_share, shared);
+            @memcpy(share, key_share.publicValue());
+        },
+        .x25519_mlkem768 => try encapsulateHybrid(private_key, client_share, share, shared),
+    }
+    assert(!std.mem.allEqual(u8, share, 0));
+    return .{ .share = share, .shared = shared };
+}
+
+/// RFC 10024 §4.2–§4.3 from the server's side: encapsulate against the
+/// client's key, agree on the X25519 half, and lay out ciphertext then
+/// X25519 share, ML-KEM secret then X25519 secret. X25519 first in time,
+/// for the reason `KeyShare.agreeHybrid` gives.
+fn encapsulateHybrid(
+    private_key: []const u8,
+    client_share: []const u8,
+    share: []u8,
+    shared: []u8,
+) Error!void {
+    assert(private_key.len == ml_kem_768.encapsulation_seed_bytes + x25519_key_bytes);
+    assert(client_share.len == ml_kem_768.encapsulation_key_bytes + x25519_key_bytes);
+    assert(share.len == ml_kem_768.ciphertext_bytes + x25519_key_bytes);
+    assert(shared.len == ml_kem_768.shared_bytes + x25519_key_bytes);
+    const randomness = private_key[0..ml_kem_768.encapsulation_seed_bytes];
+    const scalar = private_key[ml_kem_768.encapsulation_seed_bytes..][0..x25519_key_bytes];
+    var x25519_share = try KeyShare.init(.x25519, scalar);
+    defer x25519_share.deinit();
+    _ = try x25519_share.agree(
+        client_share[ml_kem_768.encapsulation_key_bytes..],
+        shared[ml_kem_768.shared_bytes..],
+    );
+    @memcpy(share[ml_kem_768.ciphertext_bytes..], x25519_share.publicValue());
+    try mlKemEncapsulate(
+        client_share[0..ml_kem_768.encapsulation_key_bytes],
+        randomness,
+        share[0..ml_kem_768.ciphertext_bytes],
+        shared[0..ml_kem_768.shared_bytes],
+    );
+}
+
+/// X25519 with both of our halves in hand (`x25519FromKeypair`), against
+/// the peer's u-coordinate.
+fn x25519Agree(
+    private_key: *const [x25519_key_bytes]u8,
+    public_key: *const [x25519_key_bytes]u8,
+    peer_public: *const [x25519_key_bytes]u8,
+    out: *[x25519_key_bytes]u8,
+) Error!void {
+    const pkey = try x25519FromKeypair(private_key, public_key);
+    defer c.EVP_PKEY_free(pkey);
+    const peer = c.EVP_PKEY_new_raw_public_key(
+        c.EVP_PKEY_X25519,
+        null,
+        peer_public,
+        x25519_key_bytes,
+    ) orelse return error.LibcryptoFailed;
+    defer c.EVP_PKEY_free(peer);
+    const written = try derive(pkey, peer, out);
+    if (written != x25519_key_bytes) return error.LibcryptoFailed;
+}
+
+/// `EVP_PKEY_derive` into `out`, with §7.4.2's all-zero abort. libcrypto
+/// already rejects the low-order X25519 result and a peer key on another
+/// curve; checking the negative space here keeps the guarantee ours, not
+/// OpenSSL's.
+fn derive(pkey: *c.EVP_PKEY, peer: *c.EVP_PKEY, out: []u8) Error!usize {
+    assert(out.len >= x25519_key_bytes);
+    assert(out.len <= group_shared_bytes_max);
+    const ctx = c.EVP_PKEY_CTX_new(pkey, null) orelse return error.LibcryptoFailed;
+    defer c.EVP_PKEY_CTX_free(ctx);
+    if (c.EVP_PKEY_derive_init(ctx) != 1) return error.LibcryptoFailed;
+    if (c.EVP_PKEY_derive_set_peer(ctx, peer) != 1) return error.IdentityElement;
+    var shared_len: usize = out.len;
+    if (c.EVP_PKEY_derive(ctx, out.ptr, &shared_len) != 1) return error.IdentityElement;
+    if (shared_len > out.len) return error.LibcryptoFailed;
+    if (std.mem.allEqual(u8, out[0..shared_len], 0)) return error.IdentityElement;
+    return shared_len;
+}
+
+/// ML-KEM-768 key generation from the embedder's seed (FIPS 203 §7.1,
+/// ML-KEM.KeyGen_internal(d, z)), as an `EVP_PKEY` holding both keys.
+///
+/// Generated rather than imported, and the difference is libcrypto's own
+/// RNG. The default provider runs a pairwise consistency test on every
+/// ML-KEM *private*-key import (`ml_kem_import` → `ml_kem_pairwise_test`,
+/// whose default type is "random"): an encapsulation under fresh
+/// randomness and a decapsulation, which we would pay for and could not
+/// replay. Generation from a seed runs no such test outside FIPS mode and
+/// draws nothing — `ossl_ml_kem_genkey` reads the seed it was handed.
+///
+/// The parameter is looked for before it is set, the way
+/// `requireDeterministicNonce` looks for RFC 6979's: a provider that did
+/// not know "seed" would generate from its own RNG and still succeed,
+/// which is the one outcome the no-randomness rule cannot survive
+/// quietly. libcrypto copies the seed and cleanses its copy after use.
+fn mlKemFromSeed(seed: *const [ml_kem_768.seed_bytes]u8) Error!*c.EVP_PKEY {
+    const ctx = c.EVP_PKEY_CTX_new_from_name(null, ml_kem_768.algorithm.ptr, null) orelse
+        return error.LibcryptoFailed;
+    defer c.EVP_PKEY_CTX_free(ctx);
+    if (c.EVP_PKEY_keygen_init(ctx) != 1) return error.LibcryptoFailed;
+    try requireSettable(ctx, c.OSSL_PKEY_PARAM_ML_KEM_SEED);
+    var params = [_]c.OSSL_PARAM{
+        c.OSSL_PARAM_construct_octet_string(c.OSSL_PKEY_PARAM_ML_KEM_SEED, @constCast(seed), seed.len),
+        c.OSSL_PARAM_construct_end(),
+    };
+    if (c.EVP_PKEY_CTX_set_params(ctx, &params) != 1) return error.LibcryptoFailed;
+    var pkey: ?*c.EVP_PKEY = null;
+    if (c.EVP_PKEY_generate(ctx, &pkey) != 1) return error.LibcryptoFailed;
+    return pkey orelse error.LibcryptoFailed;
+}
+
+/// A deterministic input the provider will honour, or a refusal. Asked of
+/// the operation the context is initialised for, which is where libcrypto
+/// answers it; a provider that does not list the parameter would ignore
+/// it and use its own RNG.
+fn requireSettable(ctx: *c.EVP_PKEY_CTX, name: [*:0]const u8) Error!void {
+    const settable = c.EVP_PKEY_CTX_settable_params(ctx);
+    if (settable == null) return error.LibcryptoFailed;
+    if (c.OSSL_PARAM_locate_const(settable, name) == null) return error.LibcryptoFailed;
+}
+
+/// The encapsulation key ML-KEM-768 key generation derives from `seed`.
+fn mlKemPublic(
+    seed: *const [ml_kem_768.seed_bytes]u8,
+    out: *[ml_kem_768.encapsulation_key_bytes]u8,
+) Error!void {
+    const pkey = try mlKemFromSeed(seed);
+    defer c.EVP_PKEY_free(pkey);
+    var public_len: usize = out.len;
+    if (c.EVP_PKEY_get_raw_public_key(pkey, out, &public_len) != 1) return error.LibcryptoFailed;
+    if (public_len != ml_kem_768.encapsulation_key_bytes) return error.LibcryptoFailed;
+}
+
+/// FIPS 203 §7.3's ML-KEM.Decaps under the key `seed` generates. Never a
+/// refusal for a ciphertext of the right length — implicit rejection
+/// answers a forged one with a secret nobody else holds, and that is the
+/// standard's answer rather than a gap — so a failure here is libcrypto's
+/// own, which RFC 10024 §4.2 answers with internal_error.
+fn mlKemDecapsulate(
+    seed: *const [ml_kem_768.seed_bytes]u8,
+    ciphertext: *const [ml_kem_768.ciphertext_bytes]u8,
+    out: *[ml_kem_768.shared_bytes]u8,
+) Error!void {
+    const pkey = try mlKemFromSeed(seed);
+    defer c.EVP_PKEY_free(pkey);
+    const ctx = c.EVP_PKEY_CTX_new_from_pkey(null, pkey, null) orelse return error.LibcryptoFailed;
+    defer c.EVP_PKEY_CTX_free(ctx);
+    if (c.EVP_PKEY_decapsulate_init(ctx, null) != 1) return error.LibcryptoFailed;
+    var shared_len: usize = out.len;
+    if (c.EVP_PKEY_decapsulate(ctx, out, &shared_len, ciphertext, ciphertext.len) != 1) {
+        return error.LibcryptoFailed;
+    }
+    if (shared_len != ml_kem_768.shared_bytes) return error.LibcryptoFailed;
+}
+
+/// The client's encapsulation key as a public-only `EVP_PKEY`. Import is
+/// where FIPS 203 §7.2's encapsulation key check happens —
+/// `ossl_ml_kem_parse_public_key` refuses a coefficient not reduced mod q
+/// — so a key that fails it surfaces from `pkeyFromBuilder` as
+/// `IdentityElement`, the illegal_parameter RFC 10024 §4.2 asks for.
+/// Public-only on purpose as well: the pairwise test that makes a private
+/// import draw randomness needs a private key to run.
+fn mlKemFromPublic(
+    encapsulation_key: *const [ml_kem_768.encapsulation_key_bytes]u8,
+) Error!*c.EVP_PKEY {
+    const builder = c.OSSL_PARAM_BLD_new() orelse return error.LibcryptoFailed;
+    defer c.OSSL_PARAM_BLD_free(builder);
+    if (c.OSSL_PARAM_BLD_push_octet_string(
+        builder,
+        c.OSSL_PKEY_PARAM_PUB_KEY,
+        encapsulation_key,
+        encapsulation_key.len,
+    ) != 1) return error.LibcryptoFailed;
+    return pkeyFromBuilder(ml_kem_768.algorithm, builder, c.EVP_PKEY_PUBLIC_KEY);
+}
+
+/// FIPS 203 §7.2's ML-KEM.Encaps against the client's key, with the
+/// embedder's `m` as its randomness: the provider's "ikme"
+/// (`OSSL_KEM_PARAM_IKME`), which it takes for exactly one encapsulation
+/// and cleanses. Looked for before it is set, for the reason
+/// `mlKemFromSeed` gives — without it the provider encapsulates under its
+/// own RNG and succeeds.
+fn mlKemEncapsulate(
+    encapsulation_key: *const [ml_kem_768.encapsulation_key_bytes]u8,
+    randomness: *const [ml_kem_768.encapsulation_seed_bytes]u8,
+    ciphertext: *[ml_kem_768.ciphertext_bytes]u8,
+    shared: *[ml_kem_768.shared_bytes]u8,
+) Error!void {
+    const pkey = try mlKemFromPublic(encapsulation_key);
+    defer c.EVP_PKEY_free(pkey);
+    const ctx = c.EVP_PKEY_CTX_new_from_pkey(null, pkey, null) orelse return error.LibcryptoFailed;
+    defer c.EVP_PKEY_CTX_free(ctx);
+    if (c.EVP_PKEY_encapsulate_init(ctx, null) != 1) return error.LibcryptoFailed;
+    try requireSettable(ctx, c.OSSL_KEM_PARAM_IKME);
+    var params = [_]c.OSSL_PARAM{
+        c.OSSL_PARAM_construct_octet_string(c.OSSL_KEM_PARAM_IKME, @constCast(randomness), randomness.len),
+        c.OSSL_PARAM_construct_end(),
+    };
+    if (c.EVP_PKEY_CTX_set_params(ctx, &params) != 1) return error.LibcryptoFailed;
+    var ciphertext_len: usize = ciphertext.len;
+    var shared_len: usize = shared.len;
+    if (c.EVP_PKEY_encapsulate(ctx, ciphertext, &ciphertext_len, shared, &shared_len) != 1) {
+        return error.LibcryptoFailed;
+    }
+    if (ciphertext_len != ml_kem_768.ciphertext_bytes) return error.LibcryptoFailed;
+    if (shared_len != ml_kem_768.shared_bytes) return error.LibcryptoFailed;
 }
 
 /// An X25519 `EVP_PKEY` carrying both halves, so that
@@ -876,6 +1292,7 @@ fn pkeyFromBuilder(
     return pkey orelse error.LibcryptoFailed;
 }
 
+/// Recover the public half of an X25519 private key.
 pub fn x25519Public(
     private_key: *const [x25519_key_bytes]u8,
     out: *[x25519_key_bytes]u8,
@@ -1383,22 +1800,22 @@ test "P-256 and P-384 key exchange agree with std.crypto and with themselves" {
     inline for (std_curves) |pair| {
         const group: Group = pair[0];
         const Curve = pair[1];
-        const private_bytes = comptime group.privateBytes();
+        const private_bytes = comptime group.clientPrivateBytes();
 
         // Two scalars an embedder might have handed us. Fixed, because
         // zssl draws no randomness and neither does its test suite.
-        var alice: [group_private_bytes_max]u8 = undefined;
-        var bob: [group_private_bytes_max]u8 = undefined;
+        var alice: [group_client_private_bytes_max]u8 = undefined;
+        var bob: [group_client_private_bytes_max]u8 = undefined;
         for (0..private_bytes) |i| {
             alice[i] = @intCast((i * 7 + 3) & 0x7f);
             bob[i] = @intCast((i * 11 + 5) & 0x7f);
         }
 
-        var alice_public: [group_public_bytes_max]u8 = undefined;
-        var bob_public: [group_public_bytes_max]u8 = undefined;
+        var alice_public: [group_client_share_bytes_max]u8 = undefined;
+        var bob_public: [group_client_share_bytes_max]u8 = undefined;
         const alice_share = try keySharePublic(group, alice[0..private_bytes], &alice_public);
         const bob_share = try keySharePublic(group, bob[0..private_bytes], &bob_public);
-        try std.testing.expectEqual(@as(usize, group.publicBytes()), alice_share.len);
+        try std.testing.expectEqual(@as(usize, group.clientShareBytes()), alice_share.len);
         try std.testing.expectEqual(@as(u8, 0x04), alice_share[0]); // §4.2.8.2: uncompressed.
 
         // Oracle one: `std.crypto`'s own scalar multiplication, which
@@ -1428,7 +1845,7 @@ test "P-256 and P-384 key exchange agree with std.crypto and with themselves" {
         // Negative space: a point that is not on the curve, a compressed
         // point, and a truncated one are all refused at the boundary
         // rather than reaching the key schedule.
-        var bogus: [group_public_bytes_max]u8 = undefined;
+        var bogus: [group_client_share_bytes_max]u8 = undefined;
         @memcpy(bogus[0..alice_share.len], alice_share);
         bogus[alice_share.len - 1] ^= 0xff;
         try std.testing.expectError(error.IdentityElement, keyShareShared(
@@ -1524,9 +1941,9 @@ test "libcrypto's error queue is empty after a failure" {
 test "KeyShare bundles both halves and agrees exactly as the one-shot does" {
     const groups = [_]Group{ .x25519, .secp256r1, .secp384r1 };
     for (groups) |group| {
-        const private_bytes = group.privateBytes();
-        var alice: [group_private_bytes_max]u8 = undefined;
-        var bob: [group_private_bytes_max]u8 = undefined;
+        const private_bytes = group.clientPrivateBytes();
+        var alice: [group_client_private_bytes_max]u8 = undefined;
+        var bob: [group_client_private_bytes_max]u8 = undefined;
         for (0..private_bytes) |i| {
             alice[i] = @intCast((i * 7 + 3) & 0x7f);
             bob[i] = @intCast((i * 11 + 5) & 0x7f);
@@ -1540,7 +1957,7 @@ test "KeyShare bundles both halves and agrees exactly as the one-shot does" {
         // The bundled public half is the same value the standalone
         // multiplication produces — the bundle is an accounting change,
         // not an arithmetic one.
-        var expected_public: [group_public_bytes_max]u8 = undefined;
+        var expected_public: [group_client_share_bytes_max]u8 = undefined;
         try std.testing.expectEqualSlices(
             u8,
             try keySharePublic(group, alice[0..private_bytes], &expected_public),
@@ -1570,7 +1987,7 @@ test "KeyShare bundles both halves and agrees exactly as the one-shot does" {
         // the boundary, before libcrypto sees it.
         try std.testing.expectError(
             error.IdentityElement,
-            alice_share.agree(bob_share.publicValue()[0 .. group.publicBytes() - 1], &from_alice),
+            alice_share.agree(bob_share.publicValue()[0 .. group.clientShareBytes() - 1], &from_alice),
         );
     }
     try std.testing.expectEqual(@as(c_ulong, 0), c.ERR_peek_error());
@@ -1649,5 +2066,186 @@ test "verifyEcdsa accepts a std.crypto signature and keeps its two refusals apar
             verifyEcdsa(other_scheme, &sec1, &content, der),
         );
     }
+    try std.testing.expectEqual(@as(c_ulong, 0), c.ERR_peek_error());
+}
+
+test "ML-KEM-768 through libcrypto agrees with std.crypto: key generation, encapsulation, decapsulation" {
+    // std's ML-KEM shares no code with libcrypto's, so the same seed giving
+    // the same encapsulation key, and the same `m` the same ciphertext and
+    // secret, is the oracle that "seed" and "ikme" are honoured: a
+    // provider quietly using its own RNG would agree on nothing here.
+    const MlKem = std.crypto.kem.ml_kem.MLKem768;
+    for ([_]u8{ 0x00, 0x5a, 0xff }) |fill| {
+        var seed: [ml_kem_768.seed_bytes]u8 = undefined;
+        for (&seed, 0..) |*byte, index| byte.* = @truncate(index *% 13 +% fill);
+        var randomness: [ml_kem_768.encapsulation_seed_bytes]u8 = undefined;
+        for (&randomness, 0..) |*byte, index| byte.* = @truncate(index *% 29 +% fill +% 1);
+
+        const theirs = try MlKem.KeyPair.generateDeterministic(seed);
+        var encapsulation_key: [ml_kem_768.encapsulation_key_bytes]u8 = undefined;
+        try mlKemPublic(&seed, &encapsulation_key);
+        try std.testing.expectEqualSlices(u8, &theirs.public_key.toBytes(), &encapsulation_key);
+
+        const expected = theirs.public_key.encapsDeterministic(&randomness);
+        var ciphertext: [ml_kem_768.ciphertext_bytes]u8 = undefined;
+        var shared: [ml_kem_768.shared_bytes]u8 = undefined;
+        try mlKemEncapsulate(&encapsulation_key, &randomness, &ciphertext, &shared);
+        try std.testing.expectEqualSlices(u8, &expected.ciphertext, &ciphertext);
+        try std.testing.expectEqualSlices(u8, &expected.shared_secret, &shared);
+
+        // Decapsulation, in both directions across the boundary.
+        var decapsulated: [ml_kem_768.shared_bytes]u8 = undefined;
+        try mlKemDecapsulate(&seed, &expected.ciphertext, &decapsulated);
+        try std.testing.expectEqualSlices(u8, &expected.shared_secret, &decapsulated);
+        const std_decapsulated = try theirs.secret_key.decaps(&ciphertext);
+        try std.testing.expectEqualSlices(u8, &shared, &std_decapsulated);
+
+        // FIPS 203's implicit rejection: a forged ciphertext decapsulates
+        // to a secret nobody else holds rather than to a refusal, and the
+        // two implementations agree on which secret that is.
+        ciphertext[0] ^= 0x01;
+        try mlKemDecapsulate(&seed, &ciphertext, &decapsulated);
+        try std.testing.expect(!std.mem.eql(u8, &shared, &decapsulated));
+        const std_rejected = try theirs.secret_key.decaps(&ciphertext);
+        try std.testing.expectEqualSlices(u8, &std_rejected, &decapsulated);
+    }
+    try std.testing.expectEqual(@as(c_ulong, 0), c.ERR_peek_error());
+}
+
+test "X25519MLKEM768 lays its halves out as RFC 10024 §4 and std's TLS client do" {
+    const MlKem = std.crypto.kem.ml_kem.MLKem768;
+    const X25519 = std.crypto.dh.X25519;
+    const group: Group = .x25519_mlkem768;
+    var client_private: [group_client_private_bytes_max]u8 = undefined;
+    for (&client_private, 0..) |*byte, index| byte.* = @truncate(index *% 7 +% 3);
+    var server_private: [group_server_private_bytes_max]u8 = undefined;
+    for (&server_private, 0..) |*byte, index| byte.* = @truncate(index *% 11 +% 5);
+    const seed = client_private[0..ml_kem_768.seed_bytes].*;
+    const client_scalar = client_private[ml_kem_768.seed_bytes..][0..x25519_key_bytes].*;
+    const randomness = server_private[0..ml_kem_768.encapsulation_seed_bytes].*;
+    const server_scalar = server_private[ml_kem_768.encapsulation_seed_bytes..][0..x25519_key_bytes].*;
+
+    var client = try KeyShare.init(group, &client_private);
+    defer client.deinit();
+    // §4.1: the encapsulation key, then the X25519 share — the order std's
+    // TLS client writes them in its own ClientHello.
+    const std_keys = try MlKem.KeyPair.generateDeterministic(seed);
+    const std_client_x25519 = X25519.KeyPair.generateDeterministic(client_scalar);
+    try std.testing.expectEqualSlices(
+        u8,
+        &(std_keys.public_key.toBytes() ++ std_client_x25519.public_key),
+        client.publicValue(),
+    );
+
+    var share_buffer: [group_server_share_bytes_max]u8 = undefined;
+    var server_shared_buffer: [group_shared_bytes_max]u8 = undefined;
+    const answer = try encapsulate(group, &server_private, client.publicValue(), &share_buffer, &server_shared_buffer);
+    try std.testing.expectEqual(@as(usize, group.serverShareBytes()), answer.share.len);
+    // §4.2: the ciphertext, then the X25519 share — std's encapsulation
+    // under the same `m`, and std's multiplication of the same scalar.
+    const std_encapsulated = std_keys.public_key.encapsDeterministic(&randomness);
+    const std_server_x25519 = X25519.KeyPair.generateDeterministic(server_scalar);
+    try std.testing.expectEqualSlices(
+        u8,
+        &(std_encapsulated.ciphertext ++ std_server_x25519.public_key),
+        answer.share,
+    );
+    // §4.3: the ML-KEM secret first, then X25519's — the reverse of the
+    // group's name, which is exactly the slip this line is here to catch.
+    const server_x25519_secret = try X25519.scalarmult(server_scalar, std_client_x25519.public_key);
+    try std.testing.expectEqualSlices(
+        u8,
+        &(std_encapsulated.shared_secret ++ server_x25519_secret),
+        answer.shared,
+    );
+
+    // The client reaches the same 64 bytes from the server's share, and so
+    // does std's own client arithmetic (`tls/Client.zig`'s `exchange`).
+    var client_shared_buffer: [group_shared_bytes_max]u8 = undefined;
+    const client_shared = try client.agree(answer.share, &client_shared_buffer);
+    try std.testing.expectEqualSlices(u8, answer.shared, client_shared);
+    const std_secret = try std_keys.secret_key.decaps(answer.share[0..ml_kem_768.ciphertext_bytes]);
+    const std_x25519_secret = try X25519.scalarmult(
+        client_scalar,
+        answer.share[ml_kem_768.ciphertext_bytes..][0..x25519_key_bytes].*,
+    );
+    try std.testing.expectEqualSlices(u8, &(std_secret ++ std_x25519_secret), client_shared);
+    // And the one-shot wrapper, which rebuilds everything from the seed.
+    var one_shot: [group_shared_bytes_max]u8 = undefined;
+    try std.testing.expectEqualSlices(
+        u8,
+        client_shared,
+        try keyShareShared(group, &client_private, answer.share, &one_shot),
+    );
+    try std.testing.expectEqual(@as(c_ulong, 0), c.ERR_peek_error());
+}
+
+test "X25519MLKEM768 refuses what RFC 10024 §4.2 refuses, at the boundary" {
+    const group: Group = .x25519_mlkem768;
+    const client_private: [group_client_private_bytes_max]u8 = @splat(0x21);
+    const server_private: [group_server_private_bytes_max]u8 = @splat(0x43);
+    var client = try KeyShare.init(group, &client_private);
+    defer client.deinit();
+    var share_buffer: [group_server_share_bytes_max]u8 = undefined;
+    var server_shared: [group_shared_bytes_max]u8 = undefined;
+    const answer = try encapsulate(group, &server_private, client.publicValue(), &share_buffer, &server_shared);
+    // Copies, because the refusals below reuse both buffers — and a
+    // refused encapsulation wipes the secret buffer it was handed.
+    const honest_share: [group_server_share_bytes_max]u8 = answer.share[0..group_server_share_bytes_max].*;
+    const honest_shared: [group_shared_bytes_max]u8 = answer.shared[0..group_shared_bytes_max].*;
+    var client_shared: [group_shared_bytes_max]u8 = undefined;
+
+    // A server share of any length but the server's is refused before
+    // decapsulation sees it — the client's own share size included, which
+    // is what a peer confusing the two sides of the KEM would send.
+    var padded: [group_client_share_bytes_max + 1]u8 = @splat(0x42);
+    @memcpy(padded[0..honest_share.len], &honest_share);
+    for ([_]usize{ 0, honest_share.len - 1, honest_share.len + 1, group.clientShareBytes() }) |length| {
+        try std.testing.expectError(error.IdentityElement, client.agree(padded[0..length], &client_shared));
+    }
+    // And a client share of any length but the client's, the server's
+    // share size included.
+    @memcpy(padded[0..group.clientShareBytes()], client.publicValue());
+    for ([_]usize{ 0, group.clientShareBytes() - 1, group.clientShareBytes() + 1, group.serverShareBytes() }) |length| {
+        try std.testing.expectError(
+            error.IdentityElement,
+            encapsulate(group, &server_private, padded[0..length], &share_buffer, &server_shared),
+        );
+    }
+
+    // FIPS 203 §7.2's encapsulation key check: a first coefficient of q
+    // itself (3329, 0xd01) is not reduced, so the key is not a key.
+    // ByteEncode_12 packs two coefficients into three bytes, low first.
+    // BoGo's MLKEMEncapKeyNotReduced sends exactly this shape.
+    var unreduced: [group_client_share_bytes_max]u8 = client.publicValue()[0..group_client_share_bytes_max].*;
+    unreduced[0] = 0x01;
+    unreduced[1] = (unreduced[1] & 0xf0) | 0x0d;
+    try std.testing.expectError(
+        error.IdentityElement,
+        encapsulate(group, &server_private, &unreduced, &share_buffer, &server_shared),
+    );
+
+    // §7.4.2 through the X25519 half, from both sides: the all-zero
+    // u-coordinate is low order, and the result it forces is refused.
+    var zero_client_x25519: [group_client_share_bytes_max]u8 = client.publicValue()[0..group_client_share_bytes_max].*;
+    @memset(zero_client_x25519[ml_kem_768.encapsulation_key_bytes..], 0);
+    try std.testing.expectError(
+        error.IdentityElement,
+        encapsulate(group, &server_private, &zero_client_x25519, &share_buffer, &server_shared),
+    );
+    var zero_server_x25519: [group_server_share_bytes_max]u8 = honest_share;
+    @memset(zero_server_x25519[ml_kem_768.ciphertext_bytes..], 0);
+    @memset(&client_shared, 0xee);
+    try std.testing.expectError(error.IdentityElement, client.agree(&zero_server_x25519, &client_shared));
+    // A refused agreement leaves no half-secret behind in the caller's buffer.
+    try std.testing.expect(std.mem.allEqual(u8, &client_shared, 0));
+
+    // A forged ciphertext is *not* refused: implicit rejection gives a
+    // secret the server does not hold, and the X25519 half still agrees.
+    var forged: [group_server_share_bytes_max]u8 = honest_share;
+    forged[0] ^= 0x01;
+    const rejected = try client.agree(&forged, &client_shared);
+    try std.testing.expect(!std.mem.eql(u8, rejected[0..ml_kem_768.shared_bytes], honest_shared[0..ml_kem_768.shared_bytes]));
+    try std.testing.expectEqualSlices(u8, honest_shared[ml_kem_768.shared_bytes..], rejected[ml_kem_768.shared_bytes..]);
     try std.testing.expectEqual(@as(c_ulong, 0), c.ERR_peek_error());
 }

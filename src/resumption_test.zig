@@ -26,7 +26,17 @@ const Schedule = key_schedule.KeySchedule(.aes_128_gcm_sha256);
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 const client_x25519_private = @as([31]u8, @splat(0x11)) ++ [_]u8{0x42};
-const server_key_share_private = @as([47]u8, @splat(0x99)) ++ [_]u8{0x24};
+/// The production client's default first hello shares the hybrid and
+/// x25519, in that order (`ClientHandshake.Config.key_shares`): entry 0
+/// is the hybrid's 96 bytes — the ML-KEM seed, then the X25519 scalar —
+/// and entry 1 takes `client_x25519_private` as its 32-byte prefix, so a
+/// server that answers on x25519 agrees with the scalar this file has
+/// always used.
+const client_key_share_private = [_][backend.group_client_private_bytes_max]u8{
+    @as([95]u8, @splat(0x4d)) ++ [_]u8{0x0b},
+    client_x25519_private ++ @as([64]u8, @splat(0)),
+};
+const server_key_share_private = @as([63]u8, @splat(0x99)) ++ [_]u8{0x24};
 
 test "§4 vectors: the binder chain, truncation arithmetic, and the PSK ladder" {
     // §3 ends where §4 begins: the resumed trace's PSK is §3's
@@ -264,7 +274,8 @@ test "resumption end to end: tickets out, PSK session up, no certificate" {
     var first: Harness = undefined;
     try first.init(null);
     defer first.deinit();
-    var client_one = Client.init(&client_x25519_private, &.{});
+    var client_one: Client = undefined;
+    client_one.init(&client_x25519_private, &.{});
     defer client_one.deinit();
     try completeHandshake(&first.server, &client_one);
     try testing.expect(!first.server.resumed);
@@ -298,7 +309,8 @@ test "resumption end to end: tickets out, PSK session up, no certificate" {
     var second: Harness = undefined;
     try second.init(&store);
     defer second.deinit();
-    var client_two = Client.init(&client_x25519_private, &.{
+    var client_two: Client = undefined;
+    client_two.init(&client_x25519_private, &.{
         .resume_with = &client_one.tickets[0],
     });
     defer client_two.deinit();
@@ -349,8 +361,7 @@ test "§4.4.1: the server verifies a binder on a retry ClientHello" {
     const ch1 = client_messages.clientHello(&ch1_storage, &.{
         .random = &random,
         .session_id = &.{},
-        .share_group = unusable_group,
-        .share_public = &@as([32]u8, @splat(0xab)),
+        .shares = &.{.{ .group = unusable_group, .share = &@as([32]u8, @splat(0xab)) }},
         .signature_schemes = &client_messages.signature_schemes_default,
         .groups = &.{client_hello.group_secp256r1},
         .psk = .{ .identity = "ticket", .obfuscated_age = 0, .binder_bytes = 32 },
@@ -360,7 +371,7 @@ test "§4.4.1: the server verifies a binder on a retry ClientHello" {
     const ch1_framed = frameHandshake(&ch1_record, ch1_storage[0..ch1.len]);
 
     // The share CH2 answers the demand with.
-    var share_storage: [backend.group_public_bytes_max]u8 = undefined;
+    var share_storage: [backend.group_client_share_bytes_max]u8 = undefined;
     const share = try backend.keySharePublic(
         .secp256r1,
         &@as([32]u8, @splat(0x71)),
@@ -396,8 +407,7 @@ test "§4.4.1: the server verifies a binder on a retry ClientHello" {
         const ch2 = client_messages.clientHello(&ch2_storage, &.{
             .random = &random,
             .session_id = &.{},
-            .share_group = client_hello.group_secp256r1,
-            .share_public = share,
+            .shares = &.{.{ .group = client_hello.group_secp256r1, .share = share }},
             .groups = &.{client_hello.group_secp256r1},
             .signature_schemes = &client_messages.signature_schemes_default,
             .psk = if (shape == .omitted)
@@ -504,7 +514,8 @@ test "§4.2.11.2: an external PSK is accepted under the ext binder label" {
     @memcpy(offer.ticket[0..ExternalStore.identity.len], ExternalStore.identity);
     @memcpy(offer.psk[0..ExternalStore.secret.len], &ExternalStore.secret);
 
-    var client = Client.init(&client_x25519_private, &.{ .resume_with = &offer });
+    var client: Client = undefined;
+    client.init(&client_x25519_private, &.{ .resume_with = &offer });
     defer client.deinit();
     try completeHandshake(&harness.server, &client);
 
@@ -548,7 +559,8 @@ test "an external PSK offered under the resumption label is refused" {
     @memcpy(offer.ticket[0..ExternalStore.identity.len], ExternalStore.identity);
     @memcpy(offer.psk[0..ExternalStore.secret.len], &ExternalStore.secret);
 
-    var client = Client.init(&client_x25519_private, &.{ .resume_with = &offer });
+    var client: Client = undefined;
+    client.init(&client_x25519_private, &.{ .resume_with = &offer });
     defer client.deinit();
     var client_out: [2 * record.wire_record_bytes_max]u8 = undefined;
     var server_out: [2 * record.wire_record_bytes_max]u8 = undefined;
@@ -564,7 +576,8 @@ test "resumption failure paths: bad binder is fatal, unknown ticket falls back" 
     var seed: Harness = undefined;
     try seed.init(null);
     defer seed.deinit();
-    var client_seed = Client.init(&client_x25519_private, &.{});
+    var client_seed: Client = undefined;
+    client_seed.init(&client_x25519_private, &.{});
     defer client_seed.deinit();
     try completeHandshake(&seed.server, &client_seed);
     var psk_buffer: [cipher_suite.hash_bytes_max]u8 = undefined;
@@ -585,7 +598,8 @@ test "resumption failure paths: bad binder is fatal, unknown ticket falls back" 
         var harness: Harness = undefined;
         try harness.init(&store);
         defer harness.deinit();
-        var client = Client.init(&client_x25519_private, &.{
+        var client: Client = undefined;
+        client.init(&client_x25519_private, &.{
             .resume_with = &client_seed.tickets[0],
             .corrupt_binder = true,
         });
@@ -603,7 +617,8 @@ test "resumption failure paths: bad binder is fatal, unknown ticket falls back" 
         var harness: Harness = undefined;
         try harness.init(&empty_store);
         defer harness.deinit();
-        var client = Client.init(&client_x25519_private, &.{
+        var client: Client = undefined;
+        client.init(&client_x25519_private, &.{
             .resume_with = &client_seed.tickets[0],
         });
         defer client.deinit();
@@ -618,7 +633,8 @@ test "resumption failure paths: bad binder is fatal, unknown ticket falls back" 
         var harness: Harness = undefined;
         try harness.init(&store);
         defer harness.deinit();
-        var client = Client.init(&client_x25519_private, &.{
+        var client: Client = undefined;
+        client.init(&client_x25519_private, &.{
             .resume_with = &client_seed.tickets[0],
             .psk_mode_byte = 0x00,
         });
@@ -715,7 +731,8 @@ test "§4.6.1: an expired ticket falls back to a full handshake, not an error" {
         @memcpy(ticket.psk[0..psk.len], &psk);
         @memcpy(ticket.ticket[0..6], "ticket");
 
-        var client = Client.init(&client_x25519_private, &.{ .resume_with = &ticket });
+        var client: Client = undefined;
+        client.init(&client_x25519_private, &.{ .resume_with = &ticket });
         defer client.deinit();
         const flight = (try harness.server.handleRecord(
             client.helloRecord(&client_out),
@@ -812,7 +829,8 @@ test "§4.2.10 end to end: early data is accepted, read, and the session complet
     harness.server.config.strike_register = &register;
 
     var ticket = EarlyDataFixture.ticket();
-    var client = Client.init(&client_x25519_private, &.{
+    var client: Client = undefined;
+    client.init(&client_x25519_private, &.{
         .resume_with = &ticket,
         .offer_early_data = true,
     });
@@ -895,7 +913,8 @@ fn earlyDataAccepted(options: struct {
     harness.server.config.alpn_protocols = options.server_alpn;
 
     var ticket = EarlyDataFixture.ticket();
-    var client = Client.init(&client_x25519_private, &.{
+    var client: Client = undefined;
+    client.init(&client_x25519_private, &.{
         .resume_with = &ticket,
         .offer_early_data = true,
         .psk_decoy_first = options.decoy_first,
@@ -1054,7 +1073,8 @@ test "§4.6.1: early data past the ticket's own limit ends the connection" {
     harness.server.config.strike_register = &register;
 
     var ticket = EarlyDataFixture.ticket();
-    var client = Client.init(&client_x25519_private, &.{
+    var client: Client = undefined;
+    client.init(&client_x25519_private, &.{
         .resume_with = &ticket,
         .offer_early_data = true,
     });
@@ -1089,7 +1109,8 @@ test "§4.6.1: a ticket advertises how much early data it permits" {
     var harness: Harness = undefined;
     try harness.init(&store);
     defer harness.deinit();
-    var client = Client.init(&client_x25519_private, &.{});
+    var client: Client = undefined;
+    client.init(&client_x25519_private, &.{});
     defer client.deinit();
     try completeHandshake(&harness.server, &client);
 
@@ -1208,7 +1229,7 @@ test "§4.2.10 end to end: our client offers 0-RTT and our server takes it" {
     @memcpy(resumption.psk[0..EarlyDataFixture.psk.len], &EarlyDataFixture.psk);
     var client = ClientHandshake.init(&.{
         .client_random = @splat(0x2c),
-        .x25519_private = client_x25519_private,
+        .key_share_private = client_key_share_private,
         .session_id = &@as([32]u8, @splat(0x33)),
         .server_name = "spike.zoxy.test",
         .certificate_policy = .insecure_no_verification,
@@ -1300,7 +1321,7 @@ fn offeringClient(
     @memcpy(resumption.psk[0..psk.len], psk);
     return ClientHandshake.init(&.{
         .client_random = @splat(0x2c),
-        .x25519_private = client_x25519_private,
+        .key_share_private = client_key_share_private,
         .session_id = &@as([32]u8, @splat(0x33)),
         .certificate_policy = .insecure_no_verification,
         .resume_session = resumption,
@@ -1430,7 +1451,7 @@ test "§4.1.2: a HelloRetryRequest withdraws the 0-RTT offer, keys and all" {
     @memcpy(resumption.psk[0..psk.len], &psk);
     var client = ClientHandshake.init(&.{
         .client_random = @splat(0x2c),
-        .x25519_private = client_x25519_private,
+        .key_share_private = client_key_share_private,
         .session_id = &@as([32]u8, @splat(0x33)),
         .certificate_policy = .insecure_no_verification,
         .resume_session = resumption,
@@ -1502,7 +1523,8 @@ test "§4.3.2: a resumed handshake refuses a certificate nobody asked for" {
     var first: Harness = undefined;
     try first.initWithClientAuth(&store, .{ .require = false });
     defer first.deinit();
-    var client_one = Client.init(&client_x25519_private, &.{});
+    var client_one: Client = undefined;
+    client_one.init(&client_x25519_private, &.{});
     defer client_one.deinit();
     try completeHandshake(&first.server, &client_one);
 
@@ -1524,7 +1546,8 @@ test "§4.3.2: a resumed handshake refuses a certificate nobody asked for" {
     var second: Harness = undefined;
     try second.initWithClientAuth(&store, .{ .require = false });
     defer second.deinit();
-    var client_two = Client.init(&client_x25519_private, &.{
+    var client_two: Client = undefined;
+    client_two.init(&client_x25519_private, &.{
         .resume_with = &client_one.tickets[0],
         .volunteer_certificate = true,
     });
@@ -1576,7 +1599,7 @@ test "§4.2.10: an accepted offer whose keys were never built errors, not panics
     @memcpy(resumption.psk[0..EarlyDataFixture.psk.len], &EarlyDataFixture.psk);
     var client = ClientHandshake.init(&.{
         .client_random = @splat(0x2c),
-        .x25519_private = client_x25519_private,
+        .key_share_private = client_key_share_private,
         .session_id = &@as([32]u8, @splat(0x33)),
         .server_name = "spike.zoxy.test",
         .certificate_policy = .insecure_no_verification,

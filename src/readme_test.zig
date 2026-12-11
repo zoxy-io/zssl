@@ -56,13 +56,14 @@ test "README: terminating TLS" {
     var reassembly: [16 * 1024]u8 = undefined;
     var flight: [zssl.Credentials.chain_bytes_max + 1024]u8 = undefined;
 
-    var entropy: [80]u8 = undefined;
+    var entropy: [96]u8 = undefined;
     std.testing.io.random(&entropy);
 
     var server = zssl.ServerHandshake.init(&.{
         .credentials = &credentials,
         .server_random = entropy[0..32].*,
-        .key_share_private = entropy[32..80].*,
+        // 64 bytes: enough for the widest group zssl answers.
+        .key_share_private = entropy[32..96].*,
         .alpn_protocols = &.{"http/1.1"},
         .reassembly = &reassembly,
         .flight = &flight,
@@ -90,14 +91,19 @@ test "README: terminating TLS" {
 
 test "README: originating TLS" {
     const socket: Socket = .{};
-    var entropy: [80]u8 = undefined;
+    var entropy: [96]u8 = undefined;
     std.testing.io.random(&entropy);
     var out: [zssl.ClientHandshake.out_bytes_min]u8 = undefined;
+
+    // The default shares are X25519MLKEM768 and x25519; each entry is the
+    // widest group's size, and a group takes the prefix it needs.
+    var key_share_private: [zssl.ClientHandshake.key_shares_max][zssl.backend.group_client_private_bytes_max]u8 = undefined;
+    std.testing.io.random(std.mem.asBytes(&key_share_private));
 
     var reassembly: [16 * 1024]u8 = undefined;
     var client = zssl.ClientHandshake.init(&.{
         .client_random = entropy[0..32].*,
-        .x25519_private = entropy[32..64].*,
+        .key_share_private = key_share_private,
         .server_name = "origin.internal",
         .alpn_protocols = &.{ "h2", "http/1.1" },
         .certificate_policy = .leaf_signature,
@@ -172,7 +178,7 @@ test "README: QUIC" {
     var credentials = try zssl.Credentials.load(cert_pem, key_pem, &chain_storage, false);
     defer credentials.deinit();
     var reassembly: [16 * 1024]u8 = undefined;
-    var entropy: [80]u8 = undefined;
+    var entropy: [96]u8 = undefined;
     std.testing.io.random(&entropy);
     const transport_parameters = "\x04\x04\x80\x10\x00\x00";
     var connection: Connection = .{};
@@ -182,7 +188,7 @@ test "README: QUIC" {
     var server = zssl.ServerHandshake.init(&.{
         .credentials = &credentials,
         .server_random = entropy[0..32].*,
-        .key_share_private = entropy[32..80].*,
+        .key_share_private = entropy[32..96].*,
         .alpn_protocols = &.{"h3"}, // §8.1: mandatory over QUIC
         .reassembly = &reassembly,
         .flight = &flight,

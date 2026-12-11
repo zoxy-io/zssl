@@ -18,17 +18,20 @@ the four decisions everything else follows from.
   `ServerHandshake` terminates, `ClientHandshake` originates. Both
   tolerate D.4's compatibility ChangeCipherSpec, bounded, and the server
   reassembles a fragmented ClientHello.
-- **The three RFC 8446 suites**, over x25519, secp256r1 and secp384r1.
-  The server takes whichever group the client offered a share for, in
-  its own preference order (§4.2.8 leaves the choice to the server), and
-  asks for the first one it holds in a HelloRetryRequest when the client
-  offered none — with §4.4.1's transcript surgery. The client advertises
-  all three, shares x25519, and answers a retry with the second scalar
-  in `Config.retry_key_share_private`. §4.1.4's illegal shapes are
-  refused and told apart: a retry that changes nothing, or names a group
-  never advertised, is `IllegalRetry`; a second retry is
-  `UnexpectedMessage`; a cookie-only retry is legal and re-sends the
-  same share.
+- **The three RFC 8446 suites**, over X25519MLKEM768 (RFC 10024),
+  x25519, secp256r1 and secp384r1. The server takes whichever group the
+  client offered a share for, in its own preference order (§4.2.8 leaves
+  the choice to the server), and asks for the first one it holds in a
+  HelloRetryRequest when the client offered none — with §4.4.1's
+  transcript surgery. Its default preference leaves the hybrid out; see
+  below. The client advertises all four, shares the hybrid and x25519 by
+  default (`Config.key_shares`, the embedder's to change), takes a
+  ServerHello for either, and answers a retry with the second secret in
+  `Config.retry_key_share_private`. §4.1.4's illegal shapes are refused
+  and told apart: a retry that changes nothing — naming either group
+  already shared — or names a group never advertised, is
+  `IllegalRetry`; a second retry is `UnexpectedMessage`; a cookie-only
+  retry is legal and re-sends the same shares.
 - **ECDSA P-256/P-384 and RSA-PSS**, signing and verification.
   rsa_pkcs1_* stays out on both sides, because §4.4.3 forbids it in
   CertificateVerify. ECDSA signs through libcrypto, with an opt-in
@@ -143,6 +146,37 @@ merely narrow, it was close to untestable by anything but our own
 client. The same argument widened the client, where BoGo drove two dozen
 retry cases no single-group client could reach.
 
+### Why a post-quantum hybrid, and why the server waits
+
+A session key agreed today can be recorded today and broken whenever a
+quantum computer large enough exists; ML-KEM is the answer the IETF
+settled on, and X25519MLKEM768 the shape the deployed web uses — Chrome,
+Firefox and OpenSSL 3.5 all offer it first. The embedder that made it
+worth doing is zrk, a load generator: it should measure a server the way
+browsers meet it, and a browser's first ClientHello carries a 1216-byte
+hybrid share.
+
+The client offers it by default, beside an x25519 share, and the second
+share is not decoration. A server without the hybrid would otherwise
+retry us into x25519, and a HelloRetryRequest is a round trip that a
+client *measuring* the server charges to the server. Two shares cost a
+second keypair and 1.2 KiB per hello; a retry costs an RTT.
+
+The hybrid is a KEM, not a Diffie–Hellman, and that reshaped the
+backend more than the protocol: the server's share is a ciphertext made
+from the client's encapsulation key, so a server cannot build its share
+before reading the client's, and the two sides' private material and
+shares differ in size. `backend.Group` asks every size of a side by
+name, and the server answers every group through one KEM-shaped
+`encapsulate` — the classical groups are a KEM whose ciphertext is the
+server's own public value.
+
+The server's *default* list leaves the hybrid out, for now, and only
+because of the ledgers: BoGo, tlsfuzzer and TLS-Anvil all drive the
+server with clients that may offer it, and moving what every corpus
+negotiates is its own slice. An embedder that names it in
+`ServerHandshake.Config.groups` gets it, and the oracles below do.
+
 ### Why QUIC, having been out
 
 "No datagram record layer" was the reason, and for DTLS it still is.
@@ -231,8 +265,16 @@ arm as an error — the honest answer, and one line.
 ## §2 The trust split
 
 The protocol state machine — where TLS CVEs live — is Zig in this tree.
-Constant-time primitives — AEAD, X25519, ECDSA — are libcrypto's, the
-most-watched assembly on earth. HKDF, HMAC, and the transcript hash are
+Constant-time primitives — AEAD, X25519, ECDSA, ML-KEM — are
+libcrypto's, the most-watched assembly on earth. The X25519MLKEM768
+hybrid is composed here from libcrypto's ML-KEM-768 and X25519 rather
+than taken whole from its `X25519MLKEM768` provider, because that
+provider accepts no deterministic inputs — it draws its own ML-KEM seed,
+encapsulation randomness and X25519 ephemeral — and §1's no-randomness
+rule has no exception for key exchange. ML-KEM-768 itself honours both:
+key generation takes FIPS 203's seed (`"seed"`) and encapsulation its
+`m` (`"ikme"`), and both are checked for before use, so a provider that
+ignored them is a refusal rather than a quiet RNG draw. HKDF, HMAC, and the transcript hash are
 Zig, `std.crypto`'s HMAC among them: hashing public-length data is not
 where the sharp edges are, and this is the same line ztls drew and zoxy
 audited. So is verifying a peer's **RSA-PSS** — a public-length message
@@ -280,8 +322,13 @@ libcrypto use, and sizes the fixed heap that libcrypto's own internals
 of libcrypto heap per session engine plus a 2 MiB base; zssl's job is to
 keep the per-record path free of *any* allocation: AEAD contexts are
 created once per traffic key (`AeadKey.init`) and reused per record; the
-X25519 `EVP_PKEY` objects live only inside one handshake's key
-agreement.
+key-exchange `EVP_PKEY` objects live only inside one call. That includes
+ML-KEM's, at a price: the client's decapsulation key is regenerated from
+its 64-byte seed at agreement rather than held across the round trip,
+because the expanded key is several KiB of the embedder's fixed heap per
+waiting handshake — for a load generator, per connection. Importing it
+instead would be no cheaper, and runs the provider's pairwise test,
+which draws randomness.
 
 ## §4 kTLS is a design input
 
@@ -344,14 +391,21 @@ branch of the schedule. The vectors are *generated* from the RFC text by
 
 **`std.crypto.tls.Client`.** A full in-memory handshake against std's
 own client: no shared code, std's X.509 and ECDSA judging our
-Certificate and CertificateVerify.
+Certificate and CertificateVerify — once over x25519, and once over
+X25519MLKEM768, where std's own ML-KEM decapsulates our server's
+ciphertext. The backend's ML-KEM is also pinned to std's directly: the
+same seed gives the same encapsulation key, the same `m` the same
+ciphertext and secret, and the hybrid's halves land in RFC 10024 §4's
+order.
 
 **Real OpenSSL** — `zig build interop`, genuine libssl over real
-sockets. Five legs: `openssl s_client` against our server over a P-256
-leaf, over a P-384 one, and through a HelloRetryRequest asserted to have
-happened rather than inferred from the group it landed on; then our
-client against `openssl s_server` over ECDSA and over RSA, both
-exercising the `chain_verifier` seam. Application bytes cross in every
+sockets. Six legs: `openssl s_client` against our server over a P-256
+leaf, over a P-384 one, through a HelloRetryRequest asserted to have
+happened rather than inferred from the group it landed on, and over
+X25519MLKEM768; then our default client against `openssl s_server` over
+ECDSA, landing on X25519MLKEM768 by both ends' account, and over RSA
+against an `s_server` without the hybrid, landing on x25519 with no
+retry. Both client legs exercise the `chain_verifier` seam. Application bytes cross in every
 leg, because a handshake that completes but cannot carry traffic has
 proven the easier half.
 

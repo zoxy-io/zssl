@@ -30,7 +30,10 @@ const cert_pem = @embedFile("cert_pem");
 const key_pem = @embedFile("key_pem");
 
 const client_x25519_private = @as([31]u8, @splat(0x31)) ++ [_]u8{0x07};
-const server_key_share_private = @as([47]u8, @splat(0x93)) ++ [_]u8{0x0e};
+const server_key_share_private = @as([63]u8, @splat(0x93)) ++ [_]u8{0x0e};
+/// X25519MLKEM768's client material: the ML-KEM seed, then the X25519
+/// scalar (`backend.Group.clientPrivateBytes`).
+const client_hybrid_private = @as([95]u8, @splat(0x4d)) ++ [_]u8{0x0b};
 
 // ---------------------------------------------------------------------
 // Timing
@@ -215,7 +218,16 @@ const Pair = struct {
         });
         pair.client = ClientHandshake.init(&.{
             .client_random = @splat(0x1a),
-            .x25519_private = client_x25519_private,
+            .key_share_private = .{
+                client_x25519_private ++ @as([64]u8, @splat(0)),
+                @splat(0),
+            },
+            // x25519 alone, not the library's hybrid-first default: every
+            // row in bench/README.md was measured over x25519 against a
+            // rustls pinned to it, and a client that also generated an
+            // ML-KEM key per handshake would move those numbers without
+            // the table saying so. The hybrid has its own rows below.
+            .key_shares = &.{zssl.client_hello.group_x25519},
             .session_id = &@as([32]u8, @splat(0x44)),
             .server_name = "spike.zoxy.test",
             .alpn_protocols = &.{"http/1.1"},
@@ -588,6 +600,84 @@ fn x25519PublicBody(_: void, iterations: usize) anyerror!u64 {
 
 var agree_share: backend.KeyShare = undefined;
 
+/// The key-exchange rows: x25519 whole and in halves, the agreement as
+/// it cost before `KeyShare` bundled the public half, and the hybrid.
+/// Split from `main`, which they had taken past TIGER_STYLE's line limit.
+fn measureKeyExchange() !void {
+    var peer_public: [32]u8 = undefined;
+    try backend.x25519Public(&server_key_share_private[0..32].*, &peer_public);
+    try measure("x25519_keygen_agree", "exchange", 0, 2000, &peer_public, x25519Body);
+    try measure("x25519_public", "keygen", 0, 2000, {}, x25519PublicBody);
+    agree_share = try backend.KeyShare.init(.x25519, &client_x25519_private);
+    try measure("x25519_shared", "agreement", 0, 2000, &peer_public, x25519SharedBody);
+    agree_share.deinit();
+    try measure(
+        "x25519_shared_rederive",
+        "agreement",
+        0,
+        2000,
+        &peer_public,
+        x25519SharedDeriveBody,
+    );
+    try measureHybrid();
+}
+
+/// X25519MLKEM768's two sides, each as a handshake pays it. Split from
+/// the scenario list so it does not push that function past the line
+/// limit; no rustls row, because the rustls harness is pinned to x25519.
+fn measureHybrid() !void {
+    var client = try backend.KeyShare.init(.x25519_mlkem768, &client_hybrid_private);
+    defer client.deinit();
+    var share: [backend.group_server_share_bytes_max]u8 = undefined;
+    var shared: [backend.group_shared_bytes_max]u8 = undefined;
+    const answer = try backend.encapsulate(
+        .x25519_mlkem768,
+        &server_key_share_private,
+        client.publicValue(),
+        &share,
+        &shared,
+    );
+    try measure("x25519mlkem768_client", "exchange", 0, 2000, answer.share, hybridClientBody);
+    try measure("x25519mlkem768_server", "exchange", 0, 2000, client.publicValue(), hybridServerBody);
+}
+
+/// The whole client side of X25519MLKEM768: the share for the hello (an
+/// ML-KEM key generation and an X25519 multiplication) and the agreement
+/// against the server's (a second key generation from the seed, the
+/// decapsulation, and the X25519 agreement). The second generation is
+/// the price of not holding libcrypto key objects across a round trip;
+/// see `backend.KeyShare`.
+fn hybridClientBody(server_share: []const u8, iterations: usize) anyerror!u64 {
+    var accumulator: u64 = 0;
+    var shared: [backend.group_shared_bytes_max]u8 = undefined;
+    for (0..iterations) |_| {
+        var share = try backend.KeyShare.init(.x25519_mlkem768, &client_hybrid_private);
+        _ = try share.agree(server_share, &shared);
+        accumulator +%= shared[0];
+        share.deinit();
+    }
+    return accumulator;
+}
+
+/// The whole server side: an encapsulation against the client's key and
+/// an X25519 multiplication and agreement.
+fn hybridServerBody(client_share: []const u8, iterations: usize) anyerror!u64 {
+    var accumulator: u64 = 0;
+    var share: [backend.group_server_share_bytes_max]u8 = undefined;
+    var shared: [backend.group_shared_bytes_max]u8 = undefined;
+    for (0..iterations) |_| {
+        const answer = try backend.encapsulate(
+            .x25519_mlkem768,
+            &server_key_share_private,
+            client_share,
+            &share,
+            &shared,
+        );
+        accumulator +%= answer.shared[0];
+    }
+    return accumulator;
+}
+
 fn x25519SharedBody(peer: *const [32]u8, iterations: usize) anyerror!u64 {
     var accumulator: u64 = 0;
     var shared: [32]u8 = undefined;
@@ -708,21 +798,7 @@ pub fn main() !void {
         &signature_storage,
     );
     try measure("ecdsa_p256_verify", "verification", 0, 2000, signature.len, verifyBody);
-    var peer_public: [32]u8 = undefined;
-    try backend.x25519Public(&server_key_share_private[0..32].*, &peer_public);
-    try measure("x25519_keygen_agree", "exchange", 0, 2000, &peer_public, x25519Body);
-    try measure("x25519_public", "keygen", 0, 2000, {}, x25519PublicBody);
-    agree_share = try backend.KeyShare.init(.x25519, &client_x25519_private);
-    try measure("x25519_shared", "agreement", 0, 2000, &peer_public, x25519SharedBody);
-    agree_share.deinit();
-    try measure(
-        "x25519_shared_rederive",
-        "agreement",
-        0,
-        2000,
-        &peer_public,
-        x25519SharedDeriveBody,
-    );
+    try measureKeyExchange();
 
     // The client's real CertificateVerify path, priced against the
     // libcrypto verifier it does not use.

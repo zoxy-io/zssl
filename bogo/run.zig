@@ -34,12 +34,13 @@ const assert = std.debug.assert;
 const boringssl_url = "https://boringssl.googlesource.com/boringssl";
 const boringssl_commit = "193233b86d6cbbc20ce30c06a8775311c11be0c4";
 
-/// What the pin above scored on 2026-11-21, on a tree with every fix
+/// What the pin above scored on 2026-12-10, on a tree with every fix
 /// the BoGo and RSA slices landed, every finding 1 through 12 that was a
-/// defect, and finding 26's TCP refusal of RFC 9001's extension.
+/// defect, finding 26's TCP refusal of RFC 9001's extension, and finding
+/// 27's X25519MLKEM768.
 /// Raise it whenever a fix moves the number up; a drop is either a
 /// regression or a suppression, and both deserve to stop the build.
-const passing_floor: u32 = 462;
+const passing_floor: u32 = 491;
 
 const work_dir = "zig-out/bogo";
 const checkout_dir = work_dir ++ "/boringssl";

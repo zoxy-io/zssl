@@ -12,6 +12,8 @@ const testing = std.testing;
 
 const Credentials = @import("Credentials.zig");
 const ServerHandshake = @import("ServerHandshake.zig");
+const backend = @import("crypto/backend_openssl.zig");
+const client_hello = @import("client_hello.zig");
 const record = @import("record.zig");
 const record_buffer = @import("record_buffer.zig");
 
@@ -126,6 +128,30 @@ const Duplex = struct {
 };
 
 test "std.crypto.tls.Client: full handshake and data, no shared code" {
+    // std's client shares X25519MLKEM768, P-256, P-384 and x25519 at
+    // once; our default server preference leaves the hybrid out, so this
+    // is the classical leg.
+    try testing.expectEqual(
+        backend.Group.x25519,
+        try handshakeWithStd(&client_hello.server_groups_default),
+    );
+}
+
+test "std.crypto.tls.Client: X25519MLKEM768, decapsulated by a stranger" {
+    // The hybrid against an implementation that shares no code with ours:
+    // std builds its share as `tls/Client.zig` does — encapsulation key,
+    // then X25519 — and decapsulates our ciphertext with its own ML-KEM.
+    // A layout or ordering slip on our side (RFC 10024 §4.2–§4.3) is a
+    // Finished that std refuses, not a test that passes.
+    try testing.expectEqual(
+        backend.Group.x25519_mlkem768,
+        try handshakeWithStd(&client_hello.groups_supported),
+    );
+}
+
+/// One full handshake, data both ways and a close, between std's client
+/// and our server preferring `groups`; answers the group it settled on.
+fn handshakeWithStd(groups: []const u16) !backend.Group {
     var chain_storage: [Credentials.chain_bytes_max]u8 = undefined;
     var credentials = try Credentials.load(
         @embedFile("testdata/cert.pem"),
@@ -139,7 +165,8 @@ test "std.crypto.tls.Client: full handshake and data, no shared code" {
     var server = ServerHandshake.init(&.{
         .credentials = &credentials,
         .server_random = @splat(0x2f),
-        .key_share_private = @as([47]u8, @splat(0x77)) ++ [_]u8{0x01},
+        .key_share_private = @as([63]u8, @splat(0x77)) ++ [_]u8{0x01},
+        .groups = groups,
         .reassembly = &reassembly,
         .flight = &flight,
     });
@@ -199,4 +226,5 @@ test "std.crypto.tls.Client: full handshake and data, no shared code" {
     // Our write side only: std's client never answers with a
     // close_notify of its own, so the read side stays open (§6.1).
     try testing.expectEqual(ServerHandshake.State.close_sent, server.state);
+    return server.key_share_group;
 }

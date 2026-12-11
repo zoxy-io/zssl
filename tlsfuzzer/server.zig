@@ -282,12 +282,12 @@ fn serve(
     const pump = &pump_storage;
     pump.init(io, stream);
 
-    var entropy: [80]u8 = undefined;
+    var entropy: [96]u8 = undefined;
     io.random(&entropy);
     var server = ServerHandshake.init(&.{
         .credentials = credentials,
         .server_random = entropy[0..32].*,
-        .key_share_private = entropy[32..80].*,
+        .key_share_private = entropy[32..96].*,
         .alpn_protocols = if (options.alpn) |*protocol| protocol[0..1] else &.{},
         .reassembly = &reassembly,
         .flight = &flight_storage,

@@ -296,11 +296,15 @@ pub const Config = struct {
     credentials: *const Credentials,
     /// Embedder-supplied entropy; zssl generates none.
     server_random: [32]u8,
-    /// The key-exchange scalar. Sized for the largest group zssl offers
-    /// (secp384r1); the shorter ones take a prefix, because stretching a
-    /// short scalar would quietly take the entropy policy away from the
-    /// embedder it belongs to.
-    key_share_private: [backend.group_private_bytes_max]u8,
+    /// The server's key-exchange secret, for whichever group the hello
+    /// settles on. Sized for the widest (`backend.Group.serverPrivateBytes`):
+    /// x25519 and secp256r1 take a 32-byte prefix as their scalar,
+    /// secp384r1 48 bytes, and X25519MLKEM768 all 64 — FIPS 203's 32-byte
+    /// encapsulation randomness `m`, then the X25519 scalar. Prefixes
+    /// rather than a stretched short secret, because stretching would
+    /// quietly take the entropy policy away from the embedder it belongs
+    /// to.
+    key_share_private: [backend.group_server_private_bytes_max]u8,
     /// Application protocols this server negotiates via ALPN, most
     /// preferred first. RFC 7301 §3.2 leaves the choice among the
     /// client's offer to the server, and this order is that choice: the
@@ -323,7 +327,11 @@ pub const Config = struct {
     /// curve — and, since a server that accepts x25519 never needs to
     /// send a retry at all, it is also the only way to put a retry under
     /// an in-tree test rather than leaving it to BoGo.
-    groups: []const u16 = &client_hello.groups_supported,
+    ///
+    /// The default leaves X25519MLKEM768 out, and naming it here is how a
+    /// server takes it: `client_hello.server_groups_default` says why the
+    /// default has not moved yet.
+    groups: []const u16 = &client_hello.server_groups_default,
     /// §4.4.2's signing set, as wire code points, in the embedder's
     /// preference order. Null leaves the choice to the key, which is
     /// what an embedder that has not thought about it wants.
@@ -644,7 +652,7 @@ pub fn init(config: *const Config) ServerHandshake {
         assert(auth.verify_schemes.len >= 1);
         assert(auth.verify_schemes.len <= server_messages.certificate_request_schemes_max);
     }
-    for (config.groups) |group| assert(client_hello.groupShareBytes(group) != null);
+    for (config.groups) |group| assert(client_hello.clientShareBytes(group) != null);
     if (config.quic) |mode| {
         // RFC 9001 §8.1: QUIC names its application by ALPN and nothing
         // else, so a server with no protocol can complete no handshake.
@@ -1387,17 +1395,20 @@ fn acceptClientHello(
         assert(self.ladder == null);
         self.ladder = Ladder.initFor(suite);
     }
-    const private_key = self.config.key_share_private[0..group.privateBytes()];
-    // One `KeyShare` for both halves of the answer. The pair used to be
-    // an agreement and a separate `keySharePublic`, which multiplied by
-    // the base point twice — once inside the agreement, discarded, and
-    // once for the share on the wire (bench/README.md).
-    var key_share = try backend.KeyShare.init(group, private_key);
-    defer key_share.deinit();
+    const private_key = self.config.key_share_private[0..group.serverPrivateBytes()];
+    // KEM-shaped for every group: the hybrid's ciphertext is made from
+    // the client's encapsulation key, so the server's share cannot exist
+    // before the client's is read, and the classical groups are a KEM
+    // whose ciphertext is our own public value. A peer share the group
+    // refuses — a point off the curve, an encapsulation key that fails
+    // FIPS 203 §7.2, an all-zero X25519 result — is `IdentityElement`,
+    // illegal_parameter (§4.2.8.2, RFC 10024 §4.2–§4.3).
+    var share_buffer: [backend.group_server_share_bytes_max]u8 = undefined;
     var shared_buffer: [backend.group_shared_bytes_max]u8 = undefined;
     defer std.crypto.secureZero(u8, &shared_buffer);
-    const shared = try key_share.agree(peer_share, &shared_buffer);
-    const public_key = key_share.publicValue();
+    const answer = try backend.encapsulate(group, private_key, peer_share, &share_buffer, &shared_buffer);
+    const shared = answer.shared;
+    const public_key = answer.share;
 
     var message_buffer: [server_messages.server_hello_bytes_max]u8 = undefined;
     const echo = self.session_echo[0..self.session_echo_bytes];

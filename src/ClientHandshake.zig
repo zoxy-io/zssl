@@ -1,23 +1,31 @@
 //! The client-side TLS 1.3 handshake (RFC 8446 §4), sans-I/O — the
 //! origination half, for speaking to upstreams. Same contract as
 //! `ServerHandshake`: whole wire records in, events out, no randomness of
-//! its own (client random and the x25519 ephemeral arrive via `Config`).
+//! its own (client random and every key-share secret arrive via `Config`).
 //!
-//! Two deliberate shapes:
+//! Three deliberate shapes:
 //!
+//! - **The first hello's key shares are the embedder's, and two by
+//!   default.** `Config.key_shares` names them: X25519MLKEM768 and x25519
+//!   unless told otherwise, so a server that speaks the hybrid takes it
+//!   and one that does not answers on x25519 at once — no
+//!   HelloRetryRequest, whose round trip a load generator would measure
+//!   as the server's latency. Both keypairs live until a ServerHello
+//!   names one of them; the other is wiped there, and the ServerHello may
+//!   name either (§4.2.8) but no other.
 //! - **HelloRetryRequest is answered when the embedder supplies a second
-//!   scalar.** This client shares x25519 and advertises secp256r1 and
-//!   secp384r1 beside it, so a server may legally retry it into either.
-//!   `Config.retry_key_share_private` is the switch: with it, the retry
-//!   earns a second ClientHello carrying the named group's share and any
-//!   cookie; without it the old structural refusal stands, because
-//!   inventing a scalar would break §1's no-randomness rule.
+//!   secret.** A server may retry us into any group in `Config.groups`
+//!   the first hello did not share. `Config.retry_key_share_private` is
+//!   the switch: with it, the retry earns a second ClientHello carrying
+//!   the named group's share and any cookie; without it the old
+//!   structural refusal stands, because inventing a scalar would break
+//!   §1's no-randomness rule.
 //!
 //!   §4.1.4's illegal shapes stay refused and are told apart: a retry
-//!   naming the group we already shared, or one naming a group we never
-//!   advertised, is `IllegalRetry` (illegal_parameter); a second retry
-//!   is `UnexpectedMessage`. A cookie-only retry is legal — the cookie
-//!   is the change — and re-sends the same share.
+//!   naming a group we already shared — either of them — or one naming a
+//!   group we never advertised, is `IllegalRetry` (illegal_parameter); a
+//!   second retry is `UnexpectedMessage`. A cookie-only retry is legal —
+//!   the cookie is the change — and re-sends the same shares.
 //!
 //!   The PSK comes along, bound to §4.4.1's reconstructed transcript —
 //!   message_hash(CH1), the retry, then the truncated CH2 — which is
@@ -90,14 +98,24 @@ hello_bytes: u16,
 /// §4.1.4 allows exactly one HelloRetryRequest. A second is a server
 /// that cannot make up its mind, and the RFC calls it unexpected_message.
 retried: bool,
-/// The group our *current* key_share is for — x25519 on the first hello,
-/// whatever the retry named on the second.
+/// The group whose share the key exchange ran under once a ServerHello
+/// has named one, which is what `negotiated().group` reports. Before
+/// that it is the first share's group, and after a retry that named a
+/// group, that group — a field the machine keeps, not an answer; ask
+/// `negotiated()`.
 share_group: u16,
-/// The keypair behind `share_group`: built once when the share is put on
-/// the wire, kept so the agreement does not rebuild it. `null` until
-/// `start`, and replaced rather than added to by a retry — CH2 carries
-/// exactly one share, so exactly one is ever live.
-key_share: ?backend.KeyShare,
+/// Whether a ServerHello has been accepted, which is what makes
+/// `negotiated` answerable. Not inferred from `ladder`: a retry builds
+/// the ladder one message earlier, naming a suite before any key
+/// exchange has been agreed.
+server_hello_accepted: bool,
+/// The keypairs behind the shares on the wire, index-aligned with them:
+/// built once when the hello is written, kept so the agreement does not
+/// rebuild them. All null until `start`. The first hello holds one per
+/// `Config.key_shares` entry; a retry naming a group replaces them all
+/// with its one (§4.1.2), and the ServerHello wipes every one it did not
+/// answer — so at most one survives into the key schedule.
+key_shares: [key_shares_max]?backend.KeyShare,
 /// The description byte of the fatal alert the peer sent, or null while
 /// it has sent none.
 ///
@@ -343,27 +361,49 @@ pub const EarlyData = struct {
 pub const Config = struct {
     /// Embedder-supplied entropy; zssl generates none.
     client_random: [32]u8,
-    x25519_private: [32]u8,
-    /// The scalar for a second key_share, and the switch that turns
-    /// HelloRetryRequest support on. Null keeps the structural refusal
-    /// this client shipped with: a retry it cannot answer is a handshake
-    /// failure, and saying so is better than pretending.
+    /// The private material behind the first ClientHello's shares: entry
+    /// `i` builds `key_shares[i]`, taking the prefix its group needs
+    /// (`backend.Group.clientPrivateBytes`) — 32 bytes for x25519 and
+    /// secp256r1, 48 for secp384r1, and 96 for X25519MLKEM768: FIPS 203's
+    /// 64-byte key-generation seed `d ‖ z`, then the X25519 scalar. An
+    /// entry past `key_shares.len` is never read.
+    ///
+    /// Embedder-supplied like every other secret here: the no-randomness
+    /// rule is what lets a seeded simulation replay a handshake exactly.
+    /// Copied into the keypairs when the hello is built and wiped from
+    /// here at once; the keypair the ServerHello did not take is wiped
+    /// there, and the one it did at `deinit`.
+    key_share_private: [key_shares_max][backend.group_client_private_bytes_max]u8,
+    /// The private material for a second ClientHello's one share, and the
+    /// switch that turns HelloRetryRequest support on. Null keeps the
+    /// structural refusal this client shipped with: a retry it cannot
+    /// answer is a handshake failure, and saying so is better than
+    /// pretending.
     ///
     /// Embedder-supplied like every other secret here, because §1's
     /// no-randomness rule does not get an exception for the second
     /// flight — a seeded simulation must replay a retried handshake as
-    /// exactly as a straight one. Sized for the widest group we
-    /// advertise; a narrower one takes the prefix, the same way
-    /// `ServerHandshake.Config.key_share_private` does.
-    retry_key_share_private: ?[backend.group_private_bytes_max]u8 = null,
-    /// What `supported_groups` offers, in preference order. The share
-    /// goes to x25519 either way; the rest are what a server may retry
-    /// us into, and only if `retry_key_share_private` is set.
-    groups: []const u16 = &.{
-        client_hello.group_x25519,
-        client_hello.group_secp256r1,
-        client_hello.group_secp384r1,
-    },
+    /// exactly as a straight one. Sized for the widest group; the group
+    /// the retry names takes the prefix it needs, as above. A cookie-only
+    /// retry never reads it: it re-sends the shares the first hello did.
+    retry_key_share_private: ?[backend.group_client_private_bytes_max]u8 = null,
+    /// What `supported_groups` offers, in preference order (§4.2.7): any
+    /// subset of `client_hello.groups_supported`. Every entry is a group a
+    /// server may retry us into — answered only if
+    /// `retry_key_share_private` is set — and every `key_shares` entry
+    /// must appear here (§4.2.8).
+    groups: []const u16 = &groups_default,
+    /// The groups the first ClientHello sends a share for, in the order
+    /// the shares go on the wire (§4.2.8's "descending order of client
+    /// preference"): one or two distinct entries, each in `groups`.
+    ///
+    /// Two by default, the hybrid and x25519, and the second is not
+    /// decoration: a server that does not speak X25519MLKEM768 answers on
+    /// x25519 straight away instead of retrying us into it, and a retry
+    /// is a round trip that a client measuring a server would charge to
+    /// the server. The price is the hybrid's 1216 bytes on every hello
+    /// and one ML-KEM key generation per handshake.
+    key_shares: []const u16 = &key_shares_default,
     /// The cipher suites the ClientHello offers, in preference order (RFC
     /// 8446 §B.4). The server picks from these alone, and a ServerHello
     /// naming another is an illegal_parameter abort (§4.1.3), so narrowing
@@ -481,7 +521,8 @@ pub const Error = backend.Error || backend.SignError || protect.Error || session
     /// it, and the connection is still intact — drain, then carry on.
     EventsPending,
     /// The ServerHello broke a rule: bad echo, unknown suite, missing or
-    /// wrong supported_versions, a PSK we never offered.
+    /// wrong supported_versions, a PSK we never offered, a key share for a
+    /// group we sent none for or of the wrong length for its group.
     BadServerHello,
     /// §4.1.4: a HelloRetryRequest that cannot be answered because it
     /// changes nothing — it names the group we already shared — or names
@@ -559,6 +600,41 @@ pub const Error = backend.Error || backend.SignError || protect.Error || session
 
 pub const out_bytes_min: u32 = record.wire_record_bytes_max;
 
+/// The most shares the first ClientHello carries; `Config.key_shares` is
+/// at most this long, and `Config.key_share_private` is this many entries.
+pub const key_shares_max = client_messages.key_shares_max;
+
+/// `Config.groups`' default, named so an embedder that narrows
+/// `key_shares` can still say "the default advertisement" in code.
+pub const groups_default = [_]u16{
+    client_hello.group_x25519_mlkem768,
+    client_hello.group_x25519,
+    client_hello.group_secp256r1,
+    client_hello.group_secp384r1,
+};
+
+/// `Config.key_shares`' default: the hybrid, then x25519 — the shape
+/// Chrome, Firefox and OpenSSL 3.5 put on the wire. Entry `i` takes
+/// `Config.key_share_private[i]`.
+pub const key_shares_default = [_]u16{
+    client_hello.group_x25519_mlkem768,
+    client_hello.group_x25519,
+};
+
+comptime {
+    // The defaults have to satisfy what `init` asserts of any config.
+    assert(key_shares_default.len <= key_shares_max);
+    for (key_shares_default) |group| {
+        assert(std.mem.indexOfScalar(u16, &groups_default, group) != null);
+    }
+}
+
+comptime {
+    // §5.1: a ClientHello goes out in one plaintext record, so the widest
+    // one — two shares, the hybrid's among them — must fit one.
+    assert(client_messages.hello_bytes_max <= record.plaintext_bytes_max);
+}
+
 /// Whether the hello offered `suite`: what a ServerHello or a
 /// HelloRetryRequest may name (§4.1.3, §4.1.4).
 fn offered(self: *const ClientHandshake, suite: CipherSuite) bool {
@@ -575,7 +651,6 @@ pub fn init(config: *const Config) ClientHandshake {
         assert(protocol.len >= 1);
         assert(protocol.len <= client_messages.alpn_protocol_bytes_max);
     }
-    assert(!std.mem.allEqual(u8, &config.x25519_private, 0));
     assert(config.cipher_suites.len >= 1);
     assert(config.cipher_suites.len <= cipher_suite.offer_max);
     for (config.cipher_suites, 0..) |suite, index| {
@@ -596,16 +671,7 @@ pub fn init(config: *const Config) ClientHandshake {
     if (config.client_credentials != null) {
         assert(config.client_auth_flight.len >= Credentials.chain_bytes_max + 1024);
     }
-    // `groups` is the embedder's, and three things about it are load
-    // bearing. It must name the group we actually share, because §4.2.8
-    // requires every key_share entry to appear in supported_groups and
-    // this client always shares x25519. Every entry must be one we can
-    // complete, for the reason `ServerHandshake` asserts the same: a
-    // group we advertise is a retry we may have to answer. And the list
-    // is bounded because `wire.Builder` bounds nothing — the hello is
-    // built into a fixed buffer.
-    assert(config.groups.len >= 1);
-    assert(config.groups.len <= client_hello.groups_supported.len);
+    assertGroups(config);
     // Bounded for the reason `groups` is: the hello is built into a
     // fixed buffer and `wire.Builder` bounds nothing. An empty list is
     // refused rather than silently meaning "all" — a client that accepts
@@ -613,12 +679,6 @@ pub fn init(config: *const Config) ClientHandshake {
     // better than a handshake_failure three flights later.
     assert(config.verify_schemes.len >= 1);
     assert(config.verify_schemes.len <= @typeInfo(backend.SignatureScheme).@"enum".field_names.len);
-    var shares_an_advertised_group = false;
-    for (config.groups) |group| {
-        assert(client_hello.groupShareBytes(group) != null);
-        if (group == client_hello.group_x25519) shares_an_advertised_group = true;
-    }
-    assert(shares_an_advertised_group);
     if (config.resume_session) |resumption| {
         assert(resumption.psk_bytes == 32 or resumption.psk_bytes == 48);
         assert(resumption.identity.len >= 1);
@@ -650,8 +710,9 @@ pub fn init(config: *const Config) ClientHandshake {
         .hello_storage = undefined,
         .hello_bytes = 0,
         .retried = false,
-        .share_group = client_hello.group_x25519,
-        .key_share = null,
+        .share_group = config.key_shares[0],
+        .server_hello_accepted = false,
+        .key_shares = @splat(null),
         .peer_alert_description = null,
         .early_send = null,
         .early_data_bytes = 0,
@@ -671,6 +732,34 @@ pub fn init(config: *const Config) ClientHandshake {
     };
 }
 
+/// What `init` holds `Config.groups` and `Config.key_shares` to.
+///
+/// `groups` is the embedder's, and two things about it are load bearing.
+/// Every entry must be one we can complete, for the reason
+/// `ServerHandshake` asserts the same: a group we advertise is a retry we
+/// may have to answer. And the list is bounded because `wire.Builder`
+/// bounds nothing — the hello is built into a fixed buffer.
+///
+/// `key_shares` is the embedder's choice of what the first hello shares:
+/// one or two distinct groups, each advertised in `groups` — §4.2.8
+/// forbids a share for a group supported_groups omits, and forbids two
+/// shares for one group — and each with private material that is not all
+/// zero, which is as close as `init` can come to telling entropy from a
+/// buffer nobody filled.
+fn assertGroups(config: *const Config) void {
+    assert(config.groups.len >= 1);
+    assert(config.groups.len <= client_hello.groups_supported.len);
+    for (config.groups) |group| assert(client_hello.clientShareBytes(group) != null);
+    assert(config.key_shares.len >= 1);
+    assert(config.key_shares.len <= key_shares_max);
+    for (config.key_shares, 0..) |wire_group, index| {
+        assert(std.mem.indexOfScalar(u16, config.groups, wire_group) != null);
+        assert(std.mem.indexOfScalar(u16, config.key_shares[0..index], wire_group) == null);
+        const group = backend.Group.fromWire(wire_group).?;
+        assert(!std.mem.allEqual(u8, config.key_share_private[index][0..group.clientPrivateBytes()], 0));
+    }
+}
+
 /// The protocol the server selected from `Config.alpn_protocols`, or
 /// null if it named none. Whether that absence is fatal is the
 /// embedder's call — a server that ignores an `h2` offer and answers
@@ -681,21 +770,44 @@ pub fn alpnSelected(self: *const ClientHandshake) ?[]const u8 {
     return self.config.alpn_protocols[index];
 }
 
+/// What a ServerHello settles (§4.1.3, §4.2.8): the suite, and the group
+/// whose share the key exchange ran under. The version is not in it —
+/// this library speaks 1.3 and nothing else, so it would be a constant.
+pub const Negotiated = struct {
+    suite: CipherSuite,
+    /// The wire code point (§4.2.7), as `Config.groups` names groups.
+    group: u16,
+};
+
+/// The suite and group the server chose, or null until its ServerHello
+/// has been accepted. Answers for the rest of the machine's life,
+/// failure included: an embedder reporting why a handshake died after
+/// the ServerHello still wants to say what it died under.
+pub fn negotiated(self: *const ClientHandshake) ?Negotiated {
+    if (!self.server_hello_accepted) return null;
+    const ladder = self.ladder.?;
+    return .{ .suite = std.meta.activeTag(ladder), .group = self.share_group };
+}
+
 pub fn deinit(self: *ClientHandshake) void {
     assert(self.ccs_seen <= ccs_seen_max);
     if (self.early_send) |*protector| protector.deinit();
     if (self.ladder) |*ladder| switch (ladder.*) {
         inline else => |*arm| arm.deinit(),
     };
-    if (self.key_share) |*share| share.deinit();
-    // The scalars themselves, not just `KeyShare`'s copy of them.
+    for (&self.key_shares) |*slot| {
+        if (slot.*) |*share| share.deinit();
+    }
+    // The private material itself, not just `KeyShare`'s copies of it.
     // `Config` is taken by value at `init`, so this machine holds the
-    // (EC)DHE private keys for its whole life — and disposing of them is
-    // the entire content of the word "ephemeral". `self.* = undefined`
-    // is not a wipe: it is a value assignment the compiler may elide,
-    // which is why every other secret here is `secureZero`'d before it.
-    std.crypto.secureZero(u8, &self.config.x25519_private);
-    if (self.config.retry_key_share_private) |*scalar| std.crypto.secureZero(u8, scalar);
+    // key-exchange secrets for as long as nobody wipes them — and
+    // disposing of them is the entire content of the word "ephemeral".
+    // The hello-building paths wipe what they consumed; this catches a
+    // machine torn down before `start`. `self.* = undefined` is not a
+    // wipe: it is a value assignment the compiler may elide, which is why
+    // every other secret here is `secureZero`'d before it.
+    for (&self.config.key_share_private) |*private| std.crypto.secureZero(u8, private);
+    if (self.config.retry_key_share_private) |*private| std.crypto.secureZero(u8, private);
     self.* = undefined;
 }
 
@@ -734,18 +846,32 @@ pub fn startCrypto(self: *ClientHandshake) quic.Crypto {
 fn buildFirstHello(self: *ClientHandshake) void {
     assert(self.state == .idle);
     assert(self.hello_bytes == 0);
-    // The private key was asserted nonzero at init; what remains is a
-    // libcrypto fault, which no peer caused and no alert can express.
-    //
-    // Kept rather than discarded: the agreement three flights from now
-    // needs this keypair, and rebuilding it from the scalar alone would
-    // make libcrypto multiply by the base point a second time to recover
-    // the public half it is about to be handed (bench/README.md).
-    assert(self.key_share == null);
-    self.key_share = backend.KeyShare.init(
-        .x25519,
-        &self.config.x25519_private,
-    ) catch unreachable;
+    var entries: [key_shares_max]client_hello.KeyShareEntry = undefined;
+    for (self.config.key_shares, 0..) |wire_group, index| {
+        assert(self.key_shares[index] == null);
+        const group = backend.Group.fromWire(wire_group).?;
+        // The private material was asserted nonzero at init; what
+        // remains is a libcrypto fault, which no peer caused and no alert
+        // can express. That includes the hybrid's: ML-KEM-768 and its
+        // "seed" parameter are in every libcrypto from 3.5 on, which the
+        // build.zig.zon pin is, and the backend's KAT against std is what
+        // would notice a pin that lost them.
+        //
+        // Kept rather than discarded: the agreement a flight from now
+        // needs this keypair, and rebuilding it from the private material
+        // alone would make libcrypto multiply by the base point a second
+        // time to recover the public half it is about to be handed
+        // (bench/README.md).
+        self.key_shares[index] = backend.KeyShare.init(
+            group,
+            self.config.key_share_private[index][0..group.clientPrivateBytes()],
+        ) catch unreachable;
+        entries[index] = .{ .group = wire_group, .share = self.key_shares[index].?.publicValue() };
+    }
+    // Every reader of the private material is above: a cookie-only retry
+    // re-sends these keypairs rather than rebuilding them, so the copy in
+    // `Config` has no use left and goes now rather than at `deinit`.
+    for (&self.config.key_share_private) |*private| std.crypto.secureZero(u8, private);
     const psk: ?client_messages.PskParams = if (self.config.resume_session) |resumption| .{
         .identity = resumption.identity,
         .obfuscated_age = resumption.obfuscated_age,
@@ -758,8 +884,7 @@ fn buildFirstHello(self: *ClientHandshake) void {
     const message = client_messages.clientHello(&self.hello_storage, &.{
         .random = &self.config.client_random,
         .session_id = self.config.session_id,
-        .share_group = client_hello.group_x25519,
-        .share_public = self.key_share.?.publicValue(),
+        .shares = entries[0..self.config.key_shares.len],
         .groups = self.config.groups,
         .cipher_suites = self.config.cipher_suites,
         .signature_schemes = self.config.verify_schemes,
@@ -988,6 +1113,98 @@ pub fn sendEarlyData(self: *ClientHandshake, bytes: []const u8, out: []u8) Error
     return try protector.seal(.application_data, bytes, out);
 }
 
+/// Swap every share the hello carries for the one a retry named, and
+/// hand back its public value.
+///
+/// Replaced rather than added to: §4.1.2 has CH2 carry exactly the share
+/// the retry asked for, and after this no first-hello keypair can be the
+/// one a ServerHello answers. The private material is wiped as soon as the
+/// keypair holds its copy, for the reason `buildFirstHello` wipes its own.
+///
+/// The new share is built *before* the old ones are torn down, so a
+/// libcrypto failure here leaves the handshake holding the shares it
+/// already had rather than a slot that is non-null and undefined. The
+/// optional's tag survives `deinit` — it only wipes the payload — so
+/// every slot is nulled as it is wiped, or `ClientHandshake.deinit`
+/// would run a second `deinit` over dead bytes on the way out.
+fn replaceKeyShares(
+    self: *ClientHandshake,
+    group: backend.Group,
+    private_key: []const u8,
+) Error![]const u8 {
+    assert(self.key_shares[0] != null); // `start` built at least one before any retry.
+    assert(private_key.len == group.clientPrivateBytes());
+    const replacement = backend.KeyShare.init(group, private_key) catch
+        return error.HandshakeFailure;
+    for (&self.key_shares) |*slot| {
+        if (slot.*) |*share| share.deinit();
+        slot.* = null;
+    }
+    self.key_shares[0] = replacement;
+    if (self.config.retry_key_share_private) |*private| std.crypto.secureZero(u8, private);
+    assert(self.key_shares[0].?.group == group);
+    return self.key_shares[0].?.publicValue();
+}
+
+/// The slot holding the keypair for `group`, if the hello on the wire
+/// carries a share for it. The question both a retry and a ServerHello
+/// turn on, asked of the keypairs themselves rather than of `Config`:
+/// after a retry, the config's `key_shares` no longer describe the wire.
+fn shareIndex(self: *const ClientHandshake, group: u16) ?u8 {
+    for (&self.key_shares, 0..) |*slot, index| {
+        if (slot.*) |*share| {
+            if (@backingInt(share.group) == group) return @intCast(index);
+        }
+    }
+    return null;
+}
+
+/// The shares the hello now on the wire carries, in wire order, as
+/// `client_messages.clientHello` takes them. Live slots are a prefix:
+/// the first hello fills `key_shares.len` of them, a retry one, and only
+/// the ServerHello — after which no hello is written — leaves a gap.
+fn liveShares(
+    self: *const ClientHandshake,
+    storage: *[key_shares_max]client_hello.KeyShareEntry,
+) []const client_hello.KeyShareEntry {
+    var count: u8 = 0;
+    for (&self.key_shares) |*slot| {
+        if (slot.*) |*share| {
+            storage[count] = .{ .group = @backingInt(share.group), .share = share.publicValue() };
+            count += 1;
+        }
+    }
+    assert(count >= 1);
+    assert(count <= key_shares_max);
+    return storage[0..count];
+}
+
+/// §4.1.2's shares for CH2: after a retry naming a group, that group's
+/// alone, built from `retry_key_share_private`; after a cookie-only
+/// retry, every share CH1 carried, the same keypairs in the same order.
+/// Keeping them is the whole of getting the cookie-only case right — the
+/// keypair the ServerHello answers is then one that is already live,
+/// rather than one re-derived from a scalar chosen by a rule that has to
+/// agree with the one that built CH1.
+fn retryShares(
+    self: *ClientHandshake,
+    named: ?u16,
+    storage: *[key_shares_max]client_hello.KeyShareEntry,
+) Error![]const client_hello.KeyShareEntry {
+    const wire_group = named orelse return self.liveShares(storage);
+    // Both checked by `handleHelloRetryRequest` before the transcript
+    // surgery: the group is one of `Config.groups`, which `init` holds to
+    // groups we can complete, and the private material is present.
+    const group = backend.Group.fromWire(wire_group).?;
+    const private = self.config.retry_key_share_private.?;
+    storage[0] = .{
+        .group = wire_group,
+        .share = try self.replaceKeyShares(group, private[0..group.clientPrivateBytes()]),
+    };
+    self.share_group = wire_group;
+    return storage[0..1];
+}
+
 /// §4.1.4. The retry names a group we advertised but did not share, and
 /// the answer is a second ClientHello carrying that share and whatever
 /// cookie came with it.
@@ -995,44 +1212,15 @@ pub fn sendEarlyData(self: *ClientHandshake, bytes: []const u8, out: []u8) Error
 /// Three ways a retry is illegal and all three are the RFC's, not ours:
 /// a second retry in one handshake ("the client MUST abort ... with an
 /// unexpected_message alert"); a group we never advertised; and a group
-/// we *did* already share, which §4.1.4 calls out by name because such a
-/// retry asks the client to change nothing and would loop.
+/// we *did* already share — either of the first hello's, when it carried
+/// two — which §4.1.4 calls out by name because such a retry asks the
+/// client to change nothing and would loop.
 ///
 /// The fourth refusal is ours and is a configuration answer rather than
 /// a protocol one: with no `retry_key_share_private` there is no second
-/// scalar to build a share from, and inventing one would break §1's
+/// secret to build a share from, and inventing one would break §1's
 /// no-randomness rule. That is `HandshakeFailure`, and it is what this
 /// client did for every retry before it could answer any.
-/// Swap the key share CH2 will carry, and hand back its public value.
-///
-/// Replaced rather than added to: CH2 carries one share, and after this
-/// the old keypair can never be the one the ServerHello answers. A
-/// cookie-only retry re-derives the same x25519 pair it already had,
-/// which is a multiplication rather than a correctness question — the
-/// alternative is a branch that has to be right about when the group did
-/// *not* change, and being wrong about that is the bug
-/// `handleServerHello` still carries a comment about.
-///
-/// The new share is built *before* the old one is torn down, so a
-/// libcrypto failure here leaves the handshake holding the share it
-/// already had rather than a `key_share` that is non-null and undefined.
-/// The optional's tag survives `deinit` — it only wipes the payload — so
-/// deinit-then-assign would leave `ClientHandshake.deinit` a second
-/// `deinit` to run over dead bytes on the way out.
-fn replaceKeyShare(
-    self: *ClientHandshake,
-    group: backend.Group,
-    private_key: []const u8,
-) Error![]const u8 {
-    assert(self.key_share != null); // `start` built one before any retry.
-    const replacement = backend.KeyShare.init(group, private_key) catch
-        return error.HandshakeFailure;
-    self.key_share.?.deinit();
-    self.key_share = replacement;
-    assert(self.key_share.?.group == group);
-    return self.key_share.?.publicValue();
-}
-
 fn handleHelloRetryRequest(
     self: *ClientHandshake,
     message: []const u8,
@@ -1060,26 +1248,18 @@ fn handleHelloRetryRequest(
     // all by itself — the retry is then "send that again and carry
     // this", which is how a stateless server keeps its retry state on
     // the client. Neither present changes nothing, and neither does a
-    // key_share naming the group we already shared; the RFC's answer to
-    // both is illegal_parameter.
-    const selected = retry.selected_group orelse self.share_group;
+    // key_share naming a group we already shared — either one, when the
+    // first hello carried two; the RFC's answer to both is
+    // illegal_parameter.
     if (retry.selected_group) |named| {
-        if (named == self.share_group) return error.IllegalRetry;
+        if (self.shareIndex(named) != null) return error.IllegalRetry;
+        if (std.mem.indexOfScalar(u16, self.config.groups, named) == null) return error.IllegalRetry;
+        // A group change needs the second secret; a cookie-only retry
+        // re-sends the keypairs it already holds and needs nothing.
+        if (self.config.retry_key_share_private == null) return error.HandshakeFailure;
     } else {
         if (retry.cookie == null) return error.IllegalRetry;
     }
-    var advertised = false;
-    for (self.config.groups) |group| {
-        if (group == selected) advertised = true;
-    }
-    if (!advertised) return error.IllegalRetry;
-    const group = backend.Group.fromWire(selected) orelse return error.IllegalRetry;
-    // A cookie-only retry re-sends the share it already sent, so the
-    // scalar is the one that built it; a group change needs the second.
-    const scalar: [backend.group_private_bytes_max]u8 = if (selected == client_hello.group_x25519)
-        self.config.x25519_private ++ @as([backend.group_private_bytes_max - 32]u8, @splat(0))
-    else
-        self.config.retry_key_share_private orelse return error.HandshakeFailure;
 
     // §4.4.1's surgery, and the reason the ladder is built here rather
     // than at the ServerHello: CH1 is replaced in the transcript by a
@@ -1093,8 +1273,9 @@ fn handleHelloRetryRequest(
         ),
     }
 
-    const share = try self.replaceKeyShare(group, scalar[0..group.privateBytes()]);
-    self.writeRetryHello(suite, selected, share, retry.cookie);
+    var entries: [key_shares_max]client_hello.KeyShareEntry = undefined;
+    const shares = try self.retryShares(retry.selected_group, &entries);
+    self.writeRetryHello(suite, shares, retry.cookie);
 
     // CH2 joins the transcript now; the ServerHello that answers it will
     // be absorbed on top, and `handleServerHello` must not re-absorb CH1.
@@ -1126,12 +1307,12 @@ fn handleHelloRetryRequest(
 fn writeRetryHello(
     self: *ClientHandshake,
     suite: CipherSuite,
-    selected: u16,
-    share: []const u8,
+    shares: []const client_hello.KeyShareEntry,
     cookie: ?[]const u8,
 ) void {
     assert(self.ladder != null);
-    assert(share.len >= 1);
+    assert(shares.len >= 1);
+    assert(shares.len <= key_shares_max);
 
     // §4.2.11 on which offers may travel: "the client SHOULD NOT offer
     // any pre-shared keys associated with a hash other than that of the
@@ -1151,8 +1332,7 @@ fn writeRetryHello(
     const second = client_messages.clientHello(&self.hello_storage, &.{
         .random = &self.config.client_random,
         .session_id = self.config.session_id,
-        .share_group = selected,
-        .share_public = share,
+        .shares = shares,
         .groups = self.config.groups,
         .cipher_suites = self.config.cipher_suites,
         .signature_schemes = self.config.verify_schemes,
@@ -1163,7 +1343,6 @@ fn writeRetryHello(
         .psk = carried,
     });
     self.hello_bytes = @intCast(second.len);
-    self.share_group = selected;
     self.retried = true;
     // §4.1.2's exception list removes `early_data` from a second
     // ClientHello, and CH2 above does not carry it. Withdrawing it on
@@ -1294,29 +1473,34 @@ fn handleServerHello(self: *ClientHandshake, message: []const u8, out: []u8) Err
         // §4.2.11: the selected PSK's hash and the suite's must agree.
         if (self.config.resume_session.?.psk_bytes != suite.hashBytes()) return error.BadServerHello;
     }
-    // The share must be for the group our *current* key_share names —
-    // x25519 on a straight handshake, the retried group after one.
-    if (server_share.group != self.share_group) return error.BadServerHello;
-    const group = backend.Group.fromWire(server_share.group) orelse return error.BadServerHello;
+    // §4.2.8: the server's share is "in the same group as one of the
+    // client's shares" — either of the first hello's, or after a retry
+    // the one it named, which §4.2.8 separately insists the ServerHello
+    // keep. A share for any other group, one we advertised included,
+    // answers a question this hello did not ask.
+    const index = self.shareIndex(server_share.group) orelse return error.BadServerHello;
     // The keypair that built the share on the wire, not one rebuilt from
     // a scalar picked here. Which scalar that was used to be re-decided
     // at this line, by the *group* rather than by `retried` — a
-    // cookie-only retry re-sends the x25519 share it already sent, so
-    // `retried` says nothing about it, and choosing by `retried` derived
-    // the shared secret from the wrong key and surfaced as a bad record
-    // MAC on the server's first flight. `start` and `handleRetry` are
-    // now the only two places that answer the question, each right where
-    // it puts a share on the wire, and the check above has already
-    // established that this is the group they answered it for.
-    const key_share = &self.key_share.?;
-    assert(key_share.group == group);
+    // cookie-only retry re-sends the share it already sent, so `retried`
+    // says nothing about it, and choosing by `retried` derived the shared
+    // secret from the wrong key and surfaced as a bad record MAC on the
+    // server's first flight. The live keypairs are now the only answer:
+    // `start` and `retryShares` build them where they put shares on the
+    // wire, and nothing re-derives one.
+    const key_share = &self.key_shares[index].?;
+    assert(@backingInt(key_share.group) == server_share.group);
+    // The other first-hello keypair is dead from here — no message can
+    // name it now — so it is wiped now rather than at `deinit`.
+    self.retireSharesExcept(index);
+    self.share_group = server_share.group;
 
     var shared_storage: [backend.group_shared_bytes_max]u8 = undefined;
+    defer std.crypto.secureZero(u8, &shared_storage);
     const shared = try key_share.agree(
         server_share.value[0..server_share.bytes],
         &shared_storage,
     );
-    defer std.crypto.secureZero(u8, &shared_storage);
     if (!self.retried) self.ladder = Ladder.initFor(suite);
     switch (self.ladder.?) {
         inline else => |*arm| {
@@ -1338,16 +1522,31 @@ fn handleServerHello(self: *ClientHandshake, message: []const u8, out: []u8) Err
         },
     }
     // §Appendix A.1: ServerHello leaves WAIT_SH for WAIT_EE.
+    self.server_hello_accepted = true;
     self.state = .awaiting_encrypted_extensions;
     return null;
 }
 
+/// Wipe every live keypair but the one at `keep`: the ServerHello has
+/// chosen, and the rest can never be agreed with.
+fn retireSharesExcept(self: *ClientHandshake, keep: u8) void {
+    assert(keep < key_shares_max);
+    assert(self.key_shares[keep] != null);
+    for (&self.key_shares, 0..) |*slot, index| {
+        if (index == keep) continue;
+        if (slot.*) |*share| share.deinit();
+        slot.* = null;
+    }
+}
+
 /// A KeyShareEntry as the ServerHello carries it: the group, and the
-/// peer's public value at whatever length that group fixes.
+/// server's value at whatever length that group fixes for a *server* —
+/// for the hybrid an ML-KEM ciphertext and an X25519 share, not the
+/// client's encapsulation key.
 const ServerShare = struct {
     group: u16,
-    value: [backend.group_public_bytes_max]u8,
-    bytes: u8,
+    value: [backend.group_server_share_bytes_max]u8,
+    bytes: u16,
 };
 
 const ServerHelloExtensions = struct {
@@ -1371,14 +1570,16 @@ fn readServerHelloExtensions(self: *ClientHandshake, body: *wire.Cursor) Error!S
                 var share = wire.Cursor.init(data);
                 const group = try share.takeU16();
                 const value_bytes = try share.takeU16();
-                // The length the group fixes, checked here rather than
-                // trusted: `keyShareShared` would refuse a wrong one, but
-                // this is the boundary that owns the peer's framing.
+                // The length the group fixes for a server's share, checked
+                // here rather than trusted: `KeyShare.agree` would refuse a
+                // wrong one, but this is the boundary that owns the peer's
+                // framing — and for the hybrid it is RFC 10024 §4.2's
+                // ciphertext-length check, illegal_parameter on failure.
                 const known = backend.Group.fromWire(group) orelse return error.BadServerHello;
-                if (value_bytes != known.publicBytes()) return error.BadServerHello;
+                if (value_bytes != known.serverShareBytes()) return error.BadServerHello;
                 const value = try share.takeSlice(value_bytes);
                 if (share.remaining() != 0) return error.BadServerHello;
-                var entry: ServerShare = .{ .group = group, .value = undefined, .bytes = @intCast(value_bytes) };
+                var entry: ServerShare = .{ .group = group, .value = undefined, .bytes = value_bytes };
                 @memcpy(entry.value[0..value.len], value);
                 result.server_share = entry;
             },

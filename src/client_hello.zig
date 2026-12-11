@@ -80,27 +80,78 @@ comptime {
 pub const group_secp256r1: u16 = 0x0017;
 pub const group_secp384r1: u16 = 0x0018;
 pub const group_x25519: u16 = 0x001d;
+/// RFC 10024's X25519MLKEM768 (draft-ietf-tls-ecdhe-mlkem): ML-KEM-768
+/// beside X25519, what Chrome, Firefox and OpenSSL 3.5 offer first.
+pub const group_x25519_mlkem768: u16 = 0x11ec;
 
-/// The groups zssl can complete, in the order it prefers them by
-/// default. x25519 first because it is the fastest and the one every
-/// modern peer offers; the NIST curves behind it because a terminating
-/// proxy meets clients that offer nothing else.
+/// Every group zssl can complete, in the order a client prefers them by
+/// default: the hybrid first, because a session it protects stays
+/// private against an adversary recording today and holding a quantum
+/// computer later; x25519 next, because it is the fastest classical
+/// group and the one every modern peer offers; the NIST curves behind
+/// them because a terminating proxy meets clients that offer nothing
+/// else.
+///
+/// What either machine's `Config.groups` may name, in any subset and
+/// order, and so the bound on how long either list can be.
+pub const groups_supported = [_]u16{ group_x25519_mlkem768, group_x25519, group_secp256r1, group_secp384r1 };
+
+/// The server's default preference: `groups_supported` without the
+/// hybrid, on purpose and for now. A server that took the hybrid whenever
+/// a client offered it would change what every adversarial corpus
+/// negotiates against our default configuration at once — BoGo,
+/// tlsfuzzer and TLS-Anvil all drive the server half with clients that
+/// may offer it — and that is a ledger move of its own, separate from the
+/// slice that taught both machines the group. An embedder opts in by
+/// naming it in `ServerHandshake.Config.groups`, and the in-tree tests
+/// that exercise the hybrid do exactly that.
 ///
 /// A *default*, not the only order: `ServerHandshake.Config.groups`
-/// takes any subset in any order, which is what lets a deployment
-/// require a curve — and what lets a test drive a HelloRetryRequest end
-/// to end, since a server that accepts x25519 never needs to send one.
-pub const groups_supported = [_]u16{ group_x25519, group_secp256r1, group_secp384r1 };
+/// takes any subset of `groups_supported` in any order, which is what
+/// lets a deployment require a curve — and what lets a test drive a
+/// HelloRetryRequest end to end, since a server that accepts x25519
+/// never needs to send one.
+pub const server_groups_default = [_]u16{ group_x25519, group_secp256r1, group_secp384r1 };
 
-/// A KeyShareEntry's share length is fixed by its group (§4.2.8.2): a
-/// raw u-coordinate for x25519, an uncompressed SEC1 point otherwise.
-pub fn groupShareBytes(group: u16) ?u16 {
+/// A ClientHello KeyShareEntry's share length, fixed by its group
+/// (§4.2.8.2): a raw u-coordinate for x25519, an uncompressed SEC1 point
+/// for the NIST curves, an ML-KEM-768 encapsulation key and then an
+/// X25519 share for the hybrid (RFC 10024 §4.1). Null for a group we
+/// cannot complete. `backend.Group.clientShareBytes` says the same per
+/// group, and `client_messages` holds the two to agreement at compile
+/// time.
+pub fn clientShareBytes(group: u16) ?u16 {
     return switch (group) {
         group_x25519 => 32,
         group_secp256r1 => 65,
         group_secp384r1 => 97,
+        group_x25519_mlkem768 => 1184 + 32,
         else => null,
     };
+}
+
+/// A ServerHello's: the same value for the classical groups, and an
+/// ML-KEM-768 ciphertext and then an X25519 share for the hybrid (RFC
+/// 10024 §4.2). Separate from `clientShareBytes` because the hybrid is a
+/// KEM, and the two sides of a KEM do not send the same kind of value.
+pub fn serverShareBytes(group: u16) ?u16 {
+    return switch (group) {
+        group_x25519, group_secp256r1, group_secp384r1 => clientShareBytes(group),
+        group_x25519_mlkem768 => 1088 + 32,
+        else => null,
+    };
+}
+
+/// The widest ServerHello share, which is what sizes a ServerHello.
+pub const server_share_bytes_max: u16 = 1088 + 32;
+
+comptime {
+    for (server_groups_default) |group| {
+        assert(std.mem.indexOfScalar(u16, &groups_supported, group) != null);
+    }
+    var widest: u16 = 0;
+    for (groups_supported) |group| widest = @max(widest, serverShareBytes(group).?);
+    assert(widest == server_share_bytes_max);
 }
 
 pub const KeyShareEntry = struct {
@@ -175,13 +226,13 @@ pub const ClientHello = struct {
     /// server, and a client's ordering is a hint.
     ///
     /// `preference` is the server's list, most wanted first; every entry
-    /// must be one `groupShareBytes` knows, which `ServerHandshake.init`
+    /// must be one `clientShareBytes` knows, which `ServerHandshake.init`
     /// asserts of the config it came from.
     pub fn preferredKeyShare(self: *const ClientHello, preference: []const u16) ?KeyShareEntry {
         assert(self.key_share_count <= groups_supported.len);
         assert(preference.len >= 1);
         for (preference) |group| {
-            assert(groupShareBytes(group) != null);
+            assert(clientShareBytes(group) != null);
             if (self.keyShareFor(group)) |share| return .{ .group = group, .share = share };
         }
         return null;
@@ -193,7 +244,7 @@ pub const ClientHello = struct {
     pub fn preferredSupportedGroup(self: *const ClientHello, preference: []const u16) ?u16 {
         assert(preference.len >= 1);
         for (preference) |group| {
-            assert(groupShareBytes(group) != null);
+            assert(clientShareBytes(group) != null);
             if (self.supportsGroup(group)) return group;
         }
         return null;
@@ -525,10 +576,11 @@ fn parseKeyShare(data: []const u8, hello: *ClientHello) Error!void {
         const group = try cursor.takeU16();
         const share_bytes = try cursor.takeU16();
         const share = try cursor.takeSlice(share_bytes);
-        const expected = groupShareBytes(group) orelse continue;
+        const expected = clientShareBytes(group) orelse continue;
         if (hello.keyShareFor(group) != null) return error.MalformedExtension;
         // A share whose length does not match its group never reaches
-        // the crypto boundary; §4.2.8.2 fixes the length per group.
+        // the crypto boundary; §4.2.8.2 fixes the length per group, and
+        // RFC 10024 §4.1 the hybrid's.
         if (share.len != expected) return error.BadKeyShare;
         assert(hello.key_share_count < groups_supported.len);
         hello.key_shares[hello.key_share_count] = .{ .group = group, .share = share };
